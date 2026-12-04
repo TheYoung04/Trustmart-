@@ -465,14 +465,17 @@ if (isset($_GET['action'])) {
             if ($search !== '') {
                 $clean_search = trim(preg_replace('/[+\-><\(\)~*\"@]/u', ' ', $search));
                 $words = array_filter(explode(' ', $clean_search), fn($w) => mb_strlen($w) > 0);
+                // Seller name is matched too — the box promises "Cari produk, penjual...".
                 if (!empty($words)) {
                     $boolean_query = implode(' ', array_map(fn($w) => '+' . $w . '*', $words));
-                    $where[]  = '(MATCH(p.name, p.description) AGAINST (? IN BOOLEAN MODE) OR p.name LIKE ? OR p.description LIKE ?)';
+                    $where[]  = '(MATCH(p.name, p.description) AGAINST (? IN BOOLEAN MODE) OR p.name LIKE ? OR p.description LIKE ? OR u.full_name LIKE ?)';
                     $params[] = $boolean_query;
                     $params[] = '%' . $search . '%';
                     $params[] = '%' . $search . '%';
+                    $params[] = '%' . $search . '%';
                 } else {
-                    $where[]  = '(p.name LIKE ? OR p.description LIKE ?)';
+                    $where[]  = '(p.name LIKE ? OR p.description LIKE ? OR u.full_name LIKE ?)';
+                    $params[] = '%' . $search . '%';
                     $params[] = '%' . $search . '%';
                     $params[] = '%' . $search . '%';
                 }
@@ -1119,7 +1122,7 @@ function trust_color(float $score): string {
                     'fraud_risk'     => (float) $p['fraud_risk'],
                 ]) ?>
                 <?php if (!empty($p['seller_hold'])): ?>
-                <span title="Penjual ini sedang dalam siasatan PTU (Lapisan AI) — pesanan baharu dihalang sementara"
+                <span title="Penjual ini sedang dalam siasatan PTU (Lapisan Risiko) — pesanan baharu dihalang sementara"
                       style="font-size:10px;font-weight:700;color:#fff;background:var(--red);padding:2px 6px;border-radius:8px;white-space:nowrap">
                   🛡 Disiasat PTU
                 </span>
@@ -1724,7 +1727,7 @@ function effectiveScore(p) {
 // the threshold and cannot disagree with the checkout gate.
 function aiBadge(p) {
   const hold = p.seller_hold
-    ? `<span title="Penjual ini sedang dalam siasatan PTU (Lapisan AI) — pesanan baharu dihalang sementara" style="font-size:10px;font-weight:700;color:#fff;background:var(--red);padding:2px 6px;border-radius:8px;white-space:nowrap">🛡 Disiasat PTU</span>`
+    ? `<span title="Penjual ini sedang dalam siasatan PTU (Lapisan Risiko) — pesanan baharu dihalang sementara" style="font-size:10px;font-weight:700;color:#fff;background:var(--red);padding:2px 6px;border-radius:8px;white-space:nowrap">🛡 Disiasat PTU</span>`
     : '';
   if (p.ai_trust_score === null || p.ai_trust_score === undefined) return hold;
   const adj = parseFloat(p.ai_adjustment || 0);
@@ -1733,9 +1736,9 @@ function aiBadge(p) {
   const color = risk >= 50 ? 'var(--red)' : 'var(--gold)';
   const label = adj < 0 ? '\u2212' + Math.abs(adj).toFixed(0) : '\u26a0';
   const title = adj < 0
-    ? `Lapisan AI mengesan isyarat risiko \u2014 skor dilaras ${adj.toFixed(0)} daripada skor asas.`
-    : 'Lapisan AI mengesan risiko penipuan yang perlu dipantau.';
-  return `${hold}<span title="${title}" style="font-size:10px;font-weight:600;color:${color}">🛡 AI ${label}</span>`;
+    ? `Lapisan risiko mengesan isyarat \u2014 skor dilaras ${adj.toFixed(0)} daripada skor asas.`
+    : 'Lapisan risiko mengesan risiko penipuan yang perlu dipantau.';
+  return `${hold}<span title="${title}" style="font-size:10px;font-weight:600;color:${color}">🛡 Risiko ${label}</span>`;
 }
 
 function trustColor(s) {

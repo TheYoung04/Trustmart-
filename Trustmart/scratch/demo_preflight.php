@@ -66,7 +66,7 @@ if ((int) $noimg > 0) {
 /* ── 3. AI hold scene (step 8: admin releases a held seller) ───── */
 echo "\n3. GERBANG AI + PENAHANAN (demo langkah 8)\n";
 if (!AI_TRUST_ENABLED) {
-    noGo('Lapisan AI dimatikan (AI_TRUST_ENABLED=false)', 'Enable it in .env if the deck is going to show the AI panel.');
+    noGo('Lapisan risiko dimatikan (AI_TRUST_ENABLED=false)', 'Enable it in .env if the deck is going to show the risk panel.');
 } else {
     $held = $pdo->prepare("SELECT tp.user_id, tp.fraud_risk, u.full_name,
             (SELECT COUNT(*) FROM products p WHERE p.seller_id=tp.user_id AND p.status='Aktif' AND p.stock>0) listings

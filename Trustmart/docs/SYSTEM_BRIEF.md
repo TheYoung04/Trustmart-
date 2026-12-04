@@ -9,11 +9,11 @@ terms (evidence units, Bayesian prior) are used deliberately; every string the
 |---|---|
 | Build | local XAMPP, `http://localhost/Trustmart`, MariaDB `trustmart` |
 | Stack | PHP 8.2 (procedural, no framework) · MySQL/MariaDB stored procedures + triggers · vanilla JS · one shared CSS design system |
-| Score formula | `TM-TRUST-2.0` · AI layer `TM-AI-1.0` |
-| Brief compiled | 1 Nov 2026 |
+| Score formula | `TM-TRUST-3.0` · risk layer `TM-RISK 1.0` |
+| Brief compiled | 1 Nov 2026 · trust section revised to v3, 25 Nov 2026 · risk-layer wording aligned (no AI branding), 29 Nov 2026 |
 | Presenter deck | `TrustMart_Konsultasi_SV.pptx` (13 slides, Malay) |
 
-Every number below was read from source in this session (`trustmart.sql`,
+Every number below was read from source (`config/schema_update_v16.sql`,
 `includes/trust_score.php`, `config/ai_trust.php`, `docs/uat/UAT_SUMMARY.md`) or
 from an executed test run. Live row counts are deliberately **not** quoted —
 they move as guards create and remove data, so a count in a document goes stale
@@ -46,14 +46,15 @@ who takes payment and never delivers, a buyer who claims non-delivery, and
 collusion rings that inflate each other's ratings. A naive "average star rating"
 fails on all three — one review out of one is shown as 5/5, and a handful of
 planted five-star reviews looks like a good seller. TrustMart's answer is a score
-that is *deliberately pessimistic when evidence is thin*, robust to a single
-reviewer's weight, and penalised by resolved disputes rather than by opinion.
+built from *smoothed rates* that keep a single trade from looking conclusive,
+robust to a single reviewer's weight, and penalised by resolved disputes and
+negative outcomes rather than by opinion.
 
 ## 3. Roles and lifecycle
 
 | Role | Malay | Console tabs (verified `showTab()` keys) |
 |---|---|---|
-| Administrator (PTU) | `pentadbir` | `admin.php` — `dash`, `pengesahan` (seller verification), `aduan`, `pengguna`, `transaksi`, `pulangan`, `barang`, `analitik`. The AI risk panel sits on the dashboard tab, not a separate one |
+| Administrator (PTU) | `pentadbir` | `admin.php` — `dash`, `pengesahan` (seller verification), `aduan`, `pengguna`, `transaksi`, `pulangan`, `barang`, `analitik`. The risk panel sits on the dashboard tab, not a separate one |
 | Seller | `penjual` | `seller.php` — `dash`, `produk` (add / edit / soft-delete), `pesanan` (confirm, reject, cancel, cash-receipt confirmation) ← red action badge, `chat`, plus profile and buyer-console links |
 | Buyer | `pembeli` | `buyer.php` — `explore` (catalogue), `pesanan` (pay, dispute, receipt, review) ← red action badge, `chat`, plus the profile link |
 
@@ -164,7 +165,7 @@ payment/       pay, callback, return, gateway simulator, expiry job
 config/        db, env, payment (shared writer), ai_trust, migrations (.sql)
 includes/      header/footer, csrf, trust_score + ai_trust helpers, notifications,
                mail helper
-product.php    public detail page (AI trust breakdown)
+product.php    public detail page (risk breakdown)
 chat_api.php   messaging; trust displayed in the chat header
 receipt.php    payment receipt
 scratch/       regression guards and one-off DB tooling
@@ -225,47 +226,61 @@ reclaims stock too. Refunds are gated: a buyer-favourable ruling that requires a
 lands in `pending_return` and cannot be paid back until the admin verifies the
 returned goods (`scratch/test_e2e_refund_gate.php`, 13/13).
 
-## 6. Trust score — `TM-TRUST-2.0`
+## 6. Trust score — `TM-TRUST-3.0`
 
-Seller weights (`recalculate_trust_score`):
+Applied by `config/schema_update_v16.sql` (local + alwaysdata, 15 Nov 2026).
+A retune inspired by TikTok Shop's Shop Performance Score: three operational
+pillars plus an identity bonus, a rolling 90-day window, and **no confidence
+multiplication** — v2's `raw × confidence` discount was retired because it
+crushed good small sellers (a seller with three clean trades scored ~50; under
+v3 the same record scores ~90). The procedure names are unchanged from v5, so
+the existing triggers keep working; the migration is idempotent and backfills
+every profile under v3.
 
-| Component | Max | Metric |
-|---|--:|---|
-| Buyer reviews | 35 | Bayesian average `(20 + Σstars) / (5 + reviewers)`, mapped `((br − 1) / 4) × 100` |
-| Order reliability | 30 | `(completed + 8) / (trials + 10) × 100`, trials = completed + seller-cancelled |
-| Dispute safety | 20 | defect rate `(adverse + 0.5) / (trials + 10)`, adverse = disputes resolved *in the buyer's favour*; metric `100 × (1 − min(1, rate / 0.25))` |
-| Responsiveness | 10 | decisions answered (confirm or cancel) within 12 h: `(timely + 4) / (decisions + 5) × 100` |
-| Identity (PTU) | 5 | flat `5` if verified, else `0` |
+Seller pillars (`recalculate_trust_score`):
 
-The priors are the point: `(20 + Σ)/(5 + n)` means a single 5-star review yields
-4.0/5, not 5.0/5; `+8/+10` and `+4/+5` do the same for fulfilment and response.
-A brand-new seller sits near the middle by default and has to earn the extremes.
-Being staff does not change any of this: the Identity component rewards *seller
-verification by PTU*, which a staff seller goes through like anyone else.
+| Pillar | Max | UI label | Metric |
+|---|--:|---|---|
+| Fulfilment | 40 | Kebolehpercayaan pesanan | `(completed + 2) / (completed + seller_cancelled + 3) × 100` — Beta(2,1) prior; only `Selesai` and *seller-caused* `Dibatalkan` count |
+| Service | 30 | Respons pantas | `(timely + 2) / (decisions + 3) × 100`, timely = order decided (confirm or cancel) within **24 h** |
+| Quality & safety | 25 | Kualiti & keselamatan | defect rate `(adverse_disputes + negative_reviews + 0.5) / (completed + seller_cancelled + 10)`; metric `100 × (1 − min(1, rate / 0.25))` — a 25 % defect rate exhausts the pillar |
+| Identity (PTU) | 5 | Pengesahan identiti PTU | flat `5` if verified, else `0` |
+
+Two deliberate changes from v2 worth stating: **star averages are gone** — only
+1–2★ reviews on *completed* (verified-purchase) orders count, as a negative
+signal inside the quality pillar (TikTok's NRR signal), so planted five-star
+reviews carry no weight at all; and the priors are now *light* Beta(2,1) — one
+clean trade yields 75 % of a pillar, not 100 %, which keeps a single trade from
+looking conclusive without punishing a genuinely good thin record. Being staff
+does not change any of this: the identity pillar rewards *seller verification by
+PTU*, which a staff seller goes through like anyone else.
 
 Buyers are scored by a separate procedure (`recalculate_buyer_trust_score`) with
-its **own components and weights**, because the risk a seller faces from a buyer
+its **own pillars and weights**, because the risk a seller faces from a buyer
 is different in kind:
 
-| Component | Max | Metric |
-|---|--:|---|
-| Order completion | 65 | `(completed + 8) / (trials + 10) × 100`, trials = completed + buyer-cancelled |
-| Dispute safety | 25 | adverse = disputes resolved *in the seller's favour*, same defect-rate curve |
-| Account standing | 10 | flat `10` while the account is active |
+| Pillar | Max | UI label | Metric |
+|---|--:|---|---|
+| Order completion | 70 | Penyelesaian pesanan | `(completed + 2) / (completed + buyer_cancelled + 3) × 100`, same Beta(2,1) prior |
+| Dispute safety | 25 | Keselamatan pertikaian | adverse = disputes resolved *in the seller's favour*; `(adverse + 0.5) / (trials + 10)`, same defect-rate curve |
+| UTHM identity | 5 | Identiti UTHM aktif | flat `5` while the account is active |
 
-A buyer leaves no star rating and does not answer orders, so those components
+A buyer leaves no star rating and does not answer orders, so those pillars
 disappear; what is measured instead is whether orders placed are orders completed.
-Both roles share the confidence multiplier, the 3-unit per-counterparty cap and the
-`Baharu` floor, and both land in the same bands: `Baharu` (no evidence), `Awal`
-(confidence <40), `Membina` (<50), `Sederhana` (<70), `Dipercayai` (<85),
-`Sangat Dipercayai` (≥85).
 
-**Confidence is a separate multiplier, not another weight:**
+**Rolling 90-day window.** Both procedures count terminal events from the last
+90 days (`Selesai` by `completed_at`, own-fault `Dibatalkan` by `cancelled_at`).
+When the window holds no terminal events, the computation falls back to the full
+record (an eBay-style low-volume rule), so recent behaviour leads but sparse
+history still scores. Which window was used is narrated in every component's
+details: `90 hari terkini` vs `semua rekod`.
+
+**Confidence is an information label, never a multiplier:**
 
 ```
-E           = Σ per-counterparty min(events_with_that_counterparty, 3)
+E           = Σ per-counterparty min(terminal_events_with_that_counterparty, 3)
 confidence  = min(100, 100 × ln(1 + E) / ln(11))
-score       = raw_score × confidence / 100        (E = 0 → 0, badge "Baharu")
+score       = clamp(raw_score, 0..100)        (E = 0 → stored 0, badge "Baharu")
 ```
 
 Qualifying events for a **seller** are `Selesai` orders plus orders *the seller*
@@ -275,27 +290,30 @@ cancelling counts against the seller. The **buyer** rule is the mirror image
 controlled. The 3-unit cap per counterparty is the anti-collusion lever: one willing
 partner cannot carry a profile. The curve is steep where it matters and saturates:
 E=1 → 28.9 %, 2 → 45.8 %, 3 → 57.8 %, 5 → 74.7 %, 10 → 100 %. Confidence labels:
-`Tiada` 0, `Rendah` <40, `Sederhana` <80, `Tinggi` ≥80.
+`Tiada` 0, `Rendah` <40, `Sederhana` <80, `Tinggi` ≥80. None of these numbers
+touches the score — the UI explicitly says the confidence figure is
+*"bukan potongan skor"* (not a score deduction).
 
-Worked contrast taken from live `trust_profiles` rows during the consultation
-session (illustrative of the mechanic; re-derives on each recompute):
+Zero evidence still stores score **0** (the raw pillar sum is kept separately),
+so brand-new accounts never look trusted on legacy surfaces; all three display
+surfaces (catalogue cards, product detail, chat header) render the grey
+**"Baharu"** badge instead of a misleading 0/100, via the shared
+`trust_display_from_row()` helper. Trust bands: `Baharu` (no evidence), `Awal`
+(confidence <40), `Membina` (score <50), `Sederhana` (<70), `Dipercayai` (<85),
+`Sangat Dipercayai` (≥85).
 
-| User | Raw | Evidence | Displayed | Reading |
-|---|--:|--:|--:|---|
-| Siti Hajar | 76.04 | 2 | **34.8** | good record, thin evidence — halved |
-| Mirza | 69.25 | 3 | **40.0** | *lower* raw, *higher* displayed |
-| Nurul Ain | 79.25 | 0 | **Baharu** | nothing earned yet |
+**Explainability:** each pillar is persisted as its own
+`trust_score_components` row (code, label, max points, metric, points, evidence
+count, details including the window used), so the UI and the admin can show *why*
+a score is what it is, and `TM-TRUST-3.0` is stored on the profile.
+`trust_explained_html()` (`includes/trust_score.php`) narrates the pillars, the
+window and the confidence-is-information rule in plain Malay, with a
+"Cara menaikkannya" (how to improve) section; the copy guard
+`scratch/test_trust_explained.php` (15 checks) asserts the v3 wording across all
+three evidence states and the live dashboards, and that no v2 formula language
+survives anywhere.
 
-A seller with a worse underlying record outranks a better-but-less-proven one, and
-that is intentional: the score is a prediction about a stranger, and a prediction
-needs a sample.
-
-**Explainability:** each component is persisted as its own
-`trust_score_components` row (label, max points, metric, points, evidence count,
-details), so the UI and the admin can show *why* a score is what it is, and the
-formula version is stored on the profile.
-
-## 7. AI trust layer — `TM-AI-1.0` (beyond-proposal enhancement)
+## 7. Risk layer — `TM-RISK 1.0` (beyond-proposal enhancement)
 
 A deterministic heuristic overlay, **not** the core deliverable, and it cannot
 overrule the Bayesian baseline:
@@ -343,7 +361,7 @@ that authenticates by reference and locks before writing.
 |---|---|
 | UAT role suites (`tests/uat/run_all.php`, run 2026-10-13) | **64 assertions, 0 failures** — buyer 19, seller 23, admin 22 |
 | Defect log (`docs/uat/DEFECTS.md`) | DEFECT-001 (returns page 500 + orphaned) and DEFECT-002 (refund completed before return verified) both **resolved**, each with a regression guard |
-| Automated guard suite (`scratch/demo_preflight.php`) | **11 guards / 267 assertions, all green** (receipt 12, receipt-unavailable 9, catalogue 12, trust-language 14, AI-hold copy 11, AI gate 6, refund gate 13, cash 29, dispute modal 31, staff accounts 67, notification badges 63) — exit 0 = GO |
+| Automated guard suite (`scratch/demo_preflight.php`) | **11 guards / 267 assertions, all green** (receipt 12, receipt-unavailable 9, catalogue 12, trust-language 14, risk-hold copy 11, risk gate 6, refund gate 13, cash 29, dispute modal 31, staff accounts 67, notification badges 63) — exit 0 = GO |
 | Browser walkthroughs | cash-receipt flow 13 steps; dispute-modal flow on both render paths; staff-account flow (register → activate → log in → buyer/seller/profile/admin) 19 steps, plus the student/staff profile-label split 11 assertions; notification badges 3 runs (seller, buyer, quiet buyer, admin card) at narrow *and* desktop widths — real clicks, **zero console errors**, the only non-2xx being the intentional `422` |
 
 Three defects are worth presenting as *method* rather than hiding, because all were
@@ -392,7 +410,7 @@ seller's orders at the end to prove nothing had moved.
   layer — the natural next step is extracting the console endpoints into a router.
 - Email activation and the password-reset mail use the local mail helper; in
   production they need real SMTP credentials in `.env`.
-- AI heuristics are keyword/pattern-based (`AI_SCAM_PATTERNS`); they are auditable
+- The risk heuristics are keyword/pattern-based (`AI_SCAM_PATTERNS`); they are auditable
   but not a trained model, which is why the layer is capped and advisory.
 - Staff status rests on the `@uthm.edu.my` mailbox plus a permissive number format.
   That is enough for a campus marketplace and was an accepted scope decision, but it

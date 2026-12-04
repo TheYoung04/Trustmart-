@@ -38,6 +38,13 @@ $options = [
 // ── Create the connection ─────────────────────────────────────
 try {
     $pdo = new PDO($dsn, DB_USER, DB_PASS, $options);
+
+    // Pin the MySQL session to the same offset as PHP (Asia/Kuala_Lumpur,
+    // set in env.php). NOW()/CURRENT_TIMESTAMP then write and compare
+    // DATETIME values in Malaysian time, matching every date() call —
+    // expiry checks (TIMESTAMPDIFF against NOW()) stay internally
+    // consistent because both sides of the comparison use this clock.
+    $pdo->exec("SET time_zone = '+08:00'");
 } catch (PDOException $e) {
     // Never echo $e->getMessage() on a live site — it exposes credentials.
     // Log to a file instead, then show a safe message to the user.

@@ -5,7 +5,7 @@
  * Crafts REAL adversarial evidence (scam-language chat, and reciprocal
  * trades if still needed) for one seller, then lets the engine COMPUTE
  * fraud_risk. Never fakes the number. Leaves ai_hold=0 so the demo story
- * is: admin sees high risk in the Lapisan AI panel → presses "Kenakan
+ * is: admin sees high risk in the Lapisan Risiko panel → presses "Kenakan
  * Tahanan" → buyer checkout is blocked 403 → admin releases → succeeds.
  *
  * Run: php scratch/seed_ai_demo.php [seller_user_id]
@@ -57,10 +57,10 @@ $prod->execute([$S]);
 $P = $prod->fetch(PDO::FETCH_ASSOC);
 if (!$P) {
     $ins = $pdo->prepare("INSERT INTO products (seller_id, name, category, description, price, stock, status)
-                          VALUES (?, 'Powerbank 20000mAh (Demo AI)', 'Elektronik',
-                                  'Produk demo untuk lintasan Lapisan AI. Stock cukup.', 45.00, 10, 'Aktif')");
+                          VALUES (?, 'Powerbank 20000mAh (Demo Risiko)', 'Elektronik',
+                                  'Produk demo untuk lintasan Lapisan Risiko. Stock cukup.', 45.00, 10, 'Aktif')");
     $ins->execute([$S]);
-    $P = ['product_id' => (int) $pdo->lastInsertId(), 'name' => 'Powerbank 20000mAh (Demo AI)'];
+    $P = ['product_id' => (int) $pdo->lastInsertId(), 'name' => 'Powerbank 20000mAh (Demo Risiko)'];
     echo "  product       : CREATED #{$P['product_id']} {$P['name']}\n";
 } else {
     echo "  product       : existing #{$P['product_id']} {$P['name']}\n";
@@ -148,8 +148,8 @@ echo "\nVERDICT: " . ($ok
     : "NOT YET — risk {$final['fraud_risk']} below " . AI_TRUST_HOLD_RISK . ". Check patterns above.\n");
 
 echo "\n-- Demo runbook --\n";
-echo "  1) Admin login (dashboard/admin.php) → tab Lapisan AI → seller #{$S} appears at risk {$final['fraud_risk']}.\n";
-echo "  2) Buyer (any, e.g. #{$B}) opens product #{$P['product_id']} → AI badge + breakdown visible on detail page.\n";
-echo "  3) Admin presses 'Kenakan Tahanan' → buyer retries checkout → 403 'Penjual ini sedang dalam siasatan PTU (Lapisan AI)'.\n";
+echo "  1) Admin login (dashboard/admin.php) → tab Lapisan Risiko → seller #{$S} appears at risk {$final['fraud_risk']}.\n";
+echo "  2) Buyer (any, e.g. #{$B}) opens product #{$P['product_id']} → risk badge + breakdown visible on detail page.\n";
+echo "  3) Admin presses 'Kenakan Tahanan' → buyer retries checkout → 403 'Penjual ini sedang dalam siasatan PTU (Lapisan Risiko)'.\n";
 echo "  4) Admin presses 'Lepaskan Tahanan' → checkout succeeds again (clean up the test order afterwards).\n";
 echo "  Baseline Bayesian score stayed {$final['score']} (invariant: AI never alters the core score).\n";

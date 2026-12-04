@@ -1215,14 +1215,14 @@ if (isset($_GET['action'])) {
                         SET ai_hold = 0, ai_hold_released_by = ?, ai_hold_released_at = CURRENT_TIMESTAMP
                       WHERE user_id = ? AND profile_role = ?'
                 )->execute([$user['user_id'], $target_id, $role]);
-                $msg = 'Sekatan AI dilepaskan — pengguna ini boleh berurus niaga semula.';
+                $msg = 'Sekatan risiko dilepaskan — pengguna ini boleh berurus niaga semula.';
             } else {
                 $pdo->prepare(
                     'UPDATE trust_profiles
                         SET ai_hold = 1, ai_hold_released_by = NULL, ai_hold_released_at = NULL
                       WHERE user_id = ? AND profile_role = ?'
                 )->execute([$target_id, $role]);
-                $msg = 'Sekatan AI dikenakan semula — pesanan baharu dihalang.';
+                $msg = 'Sekatan risiko dikenakan semula — pesanan baharu dihalang.';
             }
             echo json_encode(['success' => true, 'message' => $msg]);
             exit;
@@ -1909,7 +1909,7 @@ $urgent_disputes = $stmt->fetchAll();
         <!-- 🛡 AI Trust Layer — fraud-risk review queue -->
         <div style="margin-top:26px">
           <div class="section-hd">
-            <div class="section-title">🛡 Lapisan AI — Semakan Risiko Penipuan</div>
+            <div class="section-title">🛡 Lapisan Risiko — Semakan Penipuan</div>
             <button class="btn btn-sm" onclick="loadAiRisks()">Muat Semula</button>
           </div>
           <div class="card-box" id="ai-risk-panel">
@@ -3540,19 +3540,19 @@ async function loadAiRisks() {
   if (!el) return;
   const data = await api('get_ai_risks');
   if (!data.success) {
-    el.innerHTML = '<div class="empty-state" style="padding:14px">Gagal memuatkan data AI.</div>';
+    el.innerHTML = '<div class="empty-state" style="padding:14px">Gagal memuatkan data risiko.</div>';
     return;
   }
   if (!data.rows.length) {
     el.innerHTML = '<div class="empty-state" style="padding:14px">' +
-      '<div style="font-weight:500;color:var(--green)">✓ Tiada profil berisiko tinggi dikenal pasti oleh Lapisan AI.</div>' +
-      '<div style="font-size:11px;margin-top:4px">Pekerja AI mengimbas urus niaga pusingan, ulasan tidak tulen dan bahasa scam secara berkala.</div></div>';
+      '<div style="font-weight:500;color:var(--green)">✓ Tiada profil berisiko tinggi dikenal pasti oleh Lapisan Risiko.</div>' +
+      '<div style="font-size:11px;margin-top:4px">Pekerja automatik mengimbas urus niaga pusingan, ulasan tidak tulen dan bahasa scam secara berkala.</div></div>';
     return;
   }
   el.innerHTML = `
     <div class="tbl-wrap"><table class="tbl">
       <thead><tr>
-        <th>Pengguna</th><th>Risiko</th><th>Isyarat AI</th><th>Skor AI</th><th>Tahanan</th><th>Tindakan</th>
+        <th>Pengguna</th><th>Risiko</th><th>Isyarat Risiko</th><th>Skor Risiko</th><th>Tahanan</th><th>Tindakan</th>
       </tr></thead>
       <tbody>` +
     data.rows.map(r => {
@@ -3586,8 +3586,8 @@ async function loadAiRisks() {
 
 async function aiSetHold(userId, role, hold) {
   const msg = hold === 0
-    ? 'Lepaskan tahanan AI? Pengguna akan boleh menerima pesanan semula.'
-    : 'Kenakan tahanan AI? Pesanan baharu daripada pengguna ini akan dihalang.';
+    ? 'Lepaskan tahanan risiko? Pengguna akan boleh menerima pesanan semula.'
+    : 'Kenakan tahanan risiko? Pesanan baharu daripada pengguna ini akan dihalang.';
   if (!confirm(msg)) return;
   const data = await api('ai_set_hold', {}, { user_id: userId, profile_role: role, hold: hold });
   showToast(data.message, data.success ? 'success' : 'error');

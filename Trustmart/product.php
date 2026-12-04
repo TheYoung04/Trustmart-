@@ -102,7 +102,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_GET['action'])
         if (ai_trust_seller_hold($pdo, (int) $p['seller_id'], 'penjual')) {
             $pdo->rollBack();
             http_response_code(403);
-            die(json_encode(['success' => false, 'message' => 'Penjual ini sedang disiasat oleh pentadbir (Lapisan AI). Pesanan baharu ditahan sementara — pilih penjual lain atau cuba lagi kemudian.']));
+            die(json_encode(['success' => false, 'message' => 'Penjual ini sedang disiasat oleh pentadbir (Lapisan Risiko). Pesanan baharu ditahan sementara — pilih penjual lain atau cuba lagi kemudian.']));
         }
 
         $stock_stmt = $pdo->prepare(
@@ -402,7 +402,7 @@ require_once __DIR__ . '/includes/header.php';
           <!-- Explainable AI breakdown — buyers can see exactly why. -->
           <details style="margin:-8px 0 16px;font-size:12px">
             <summary style="cursor:pointer;color:var(--ink3);font-size:11px;outline:none">
-              Bagaimana kami mengesahkan penjual ini? (Lapisan AI Anti-Penipuan)
+              Bagaimana kami mengesahkan penjual ini? (Lapisan Risiko Anti-Penipuan)
             </summary>
             <?= ai_trust_detail_html($seller_ai) ?>
           </details>

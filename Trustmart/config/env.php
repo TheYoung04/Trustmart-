@@ -6,6 +6,13 @@
  * Falls back to default values if .env doesn't exist
  */
 
+// ── Application timezone ──────────────────────────────────────
+// All PHP date() output (admin header clock, receipts, notes) must read
+// Malaysian time regardless of the host's php.ini default (alwaysdata
+// defaults to Europe/Paris). The MySQL session is pinned to the same
+// offset in config/db.php so NOW() and PHP's clock agree.
+date_default_timezone_set('Asia/Kuala_Lumpur');
+
 function load_env($path = null) {
     // Default to .env in project root
     if ($path === null) {

@@ -49,8 +49,8 @@ $cx = 660; $cw = 560;
 $els[] = card($cx, 136, $cw, 150, C_CARD, [
     hl('Skor kepercayaan hibrid', 14, C_ACCENT),
     bl('Teras Bayesian deterministik dalam MySQL (trigger + stored procedure)'),
-    bl('Lapisan AI: pengesanan scam dalam chat & kredibiliti review'),
-    bl('Paparan satu skor efektif; badge AI hanya bila kedua-dua berbeza'),
+    bl('Lapisan Risiko: pengesanan scam dalam chat & kredibiliti review'),
+    bl('Paparan satu skor efektif; badge risiko hanya bila kedua-dua berbeza'),
 ]);
 $els[] = card($cx, 302, $cw, 150, C_CARD, [
     hl('Bayaran & status terkunci', 14, C_ACCENT),
@@ -71,7 +71,7 @@ $S[] = ['els' => $els, 'bg' => C_BG, 'notes' =>
     '90 saat. Frame masalah (scam P2P) → jawapan (trust score yang dipacu transaksi sebenar). Tiga kad kanan ialah tiga tulang belakang teknikal yang akan diperincikan slide berikutnya.'];
 
 /* 3 — Hybrid trust scoring -------------------------------------------------- */
-$els = chrome('TERAS TEKNIKAL', 'Skor kepercayaan: teras (skop proposal) + AI (tambahan)', 3, $TOTAL);
+$els = chrome('TERAS TEKNIKAL', 'Skor kepercayaan: teras (skop proposal) + lapisan risiko (tambahan)', 3, $TOTAL);
 $els[] = card(60, 140, 565, 250, C_ACC_T, [
     para([run('1 · Teras deterministik (MySQL) — SKOP', 15, C_ACCENT, true)], 'left', 110, 8),
     bl('Bayesian/rule-based dikira dalam trigger & stored procedure atas transaksi, dispute dan review'),
@@ -79,20 +79,20 @@ $els[] = card(60, 140, 565, 250, C_ACC_T, [
     bl('Deterministik & boleh audit: skor yang sama dipapar di kad katalog, halaman produk dan header chat melalui trust_display_from_row()'),
 ], ['color' => 'BBD8DB', 'wPt' => 1]);
 $els[] = card(655, 140, 565, 250, C_AMB_T, [
-    para([run('2 · Lapisan AI (overlay) — LUAR SKOP', 15, C_AMBER, true)], 'left', 110, 8),
+    para([run('2 · Lapisan Risiko (overlay) — LUAR SKOP', 15, C_AMBER, true)], 'left', 110, 8),
     bl('Menganalisis isyarat scam dalam chat, kredibiliti review dan corak tingkah laku → fraud_risk'),
-    bl('Lapisan boleh audit: skor AI ialah semakan tambahan, bukan pengganti teras'),
+    bl('Lapisan boleh audit: skor risiko ialah semakan tambahan, bukan pengganti teras'),
     bl('Gerbang checkout: fraud_risk ≥ AI_TRUST_HOLD_RISK dan ai_hold=1 → order ditahan melainkan admin lepaskan'),
 ], ['color' => 'EED9BC', 'wPt' => 1]);
 $els[] = card(60, 414, 1160, 130, C_CARD, [
     para([run('Kedudukan skop: proposal hanya mengikat teras deterministik', 14, C_TEXT, true)], 'left', 108, 6),
-    para([run('§4.0/§5.0 proposal: "algoritma maklum balas yang telus" + sejarah transaksi = teras MySQL (diuji UAT 64/64). AI TM-AI-1.0 ialah lapisan optional (AI_TRUST_ENABLED) untuk isyarat scam §2.0 — ditambah sebagai nilai tambah, bukan pengganti teras.', 12, C_MED)], 'left', 122),
+    para([run('§4.0/§5.0 proposal: "algoritma maklum balas yang telus" + sejarah transaksi = teras MySQL (diuji UAT 64/64). Lapisan risiko TM-RISK 1.0 ialah lapisan optional (AI_TRUST_ENABLED) untuk isyarat scam §2.0 — enjin peraturan deterministik, ditambah sebagai nilai tambah, bukan pengganti teras.', 12, C_MED)], 'left', 122),
 ]);
 $els[] = tb(60, 562, 1160, 66, [
-    para([run('Untuk viva: ', 12, C_ACCENT, true), run('bentangkan teras sebagai deliverable yang diikat proposal; AI sebagai bonus yang berfungsi (ujian pengesan 15/15 + gate 6/6 lulus) supaya skop dan bukti tetap selari.', 12, C_MED)], 'left', 124),
+    para([run('Untuk viva: ', 12, C_ACCENT, true), run('bentangkan teras sebagai deliverable yang diikat proposal; lapisan risiko sebagai bonus yang berfungsi (ujian pengesan 15/15 + gate 6/6 lulus) supaya skop dan bukti tetap selari.', 12, C_MED)], 'left', 124),
 ]);
 $S[] = ['els' => $els, 'bg' => C_BG, 'notes' =>
-    '2 minit. Teras = MySQL trigger/stored procedure (boleh audit, deterministik) — INI yang diikat proposal (§4.0/§5.0 algoritma telus). AI = overlay optional yang saya tambah untuk isyarat scam §2.0. Bincang jujur: AI di luar skop proposal, jadi bentang sebagai bonus, bukan teras. Sudah disahkan berfungsi: pengesan 15/15 + gate 6/6 lulus.'];
+    '2 minit. Teras = MySQL trigger/stored procedure (boleh audit, deterministik) — INI yang diikat proposal (§4.0/§5.0 algoritma telus). Lapisan risiko = overlay optional yang saya tambah untuk isyarat scam §2.0 — enjin peraturan, bukan AI. Bincang jujur: lapisan ini di luar skop proposal, jadi bentang sebagai bonus, bukan teras. Sudah disahkan berfungsi: pengesan 15/15 + gate 6/6 lulus.'];
 
 /* 4 — Trust score mechanics -------------------------------------------------- */
 $els = chrome('TERAS TEKNIKAL', 'Bagaimana skor kepercayaan dikira — tiga langkah', 4, $TOTAL);
@@ -187,13 +187,13 @@ $S[] = ['els' => $els, 'bg' => C_BG, 'notes' =>
 $els = chrome('SESI DEMO', 'Laluan demo langsung — 8 langkah, satu pusingan penuh', 5, $TOTAL);
 $steps = [
     ['1', 'Login pembeli', 'katalog dengan kad skor kepercayaan'],
-    ['2', 'Butiran produk', 'AI Trust breakdown + skor konsisten'],
+    ['2', 'Butiran produk', 'Pecahan Lapisan Risiko + skor konsisten'],
     ['3', 'Checkout', 'satu pemilih: Bayar Terus / Dalam Talian'],
     ['4', 'Bayar + gateway_sim', 'satu penulis terminal-state idempotent'],
     ['5', 'Resit + My Orders', 'status Menunggu → rekod bayaran'],
     ['6', 'Seller sahkan', 'Selesai hanya oleh pembeli'],
     ['7', 'Review → skor berubah', 'header chat & kad ikut trust_profiles'],
-    ['8', 'Admin console', 'refund (gerbang), dispute, panel risiko AI'],
+    ['8', 'Admin console', 'refund (gerbang), dispute, panel Lapisan Risiko'],
 ];
 $bw = 272; $gap = 24; $x0 = 60;
 foreach ($steps as $i => $st) {
@@ -332,19 +332,19 @@ foreach ($gaps as $i => $g) {
 $els[] = card(790, 142, 430, 468, C_AMB_T, [
     para([run('Persediaan sebelum demo esok', 14, C_AMBER, true)], 'left', 108, 8),
     bl('Seed 1 dispute berstatus terbuka (A4 kini kosong — data-blocked)'),
-    bl('Seed profil dengan fraud_risk > 0 supaya panel risiko AI tidak kosong (A8)'),
+    bl('Seed profil dengan fraud_risk > 0 supaya panel Lapisan Risiko tidak kosong (A8)'),
     bl('Semak 1 penjual "Menunggu" untuk tunjuk gerbang pengesahan PTU'),
     bl('Reset demo accounts + pastikan katalog 10 produk uploads ada'),
     bl('Buka tab login buyer/seller/admin siap-siap'),
 ], ['color' => 'EED9BC', 'wPt' => 1]);
 $S[] = ['els' => $els, 'bg' => C_BG, 'notes' =>
-    '1 minit. SV akan hormati kejujuran coverage gaps — ini dari UAT_SUMMARY.md s4. Kad kanan checklist konkret sebelum masuk sesi: dua item admin (dispute, AI risk) kini kosong data, jadi seed dulu atau panel nampak rosak semasa demo.'];
+    '1 minit. SV akan hormati kejujuran coverage gaps — ini dari UAT_SUMMARY.md s4. Kad kanan checklist konkret sebelum masuk sesi: dua item admin (dispute, risiko) kini kosong data, jadi seed dulu atau panel nampak rosak semasa demo.'];
 
 /* 10 — Questions for SV -------------------------------------------------------- */
 $els = chrome('PERBINCANGAN', 'Empat perkara yang memerlukan keputusan/pendapat SV', 10, $TOTAL);
 $qs = [
     ['Q1 · Gerbang DEFECT-002', 'Pendekatan "kuatkan, bukan bersara" (409 + simpan prosedur) sudah betul dari segi perniagaan, atau flow patut berbeza — contohnya pembeli sah pulangan dulu?'],
-    ['Q2 · Adakah AI dalam skop?', 'Proposal menetapkan algoritma skor kepercayaan yang telus, bukan AI. Terima lapisan AI sebagai penambahbaikan luar skop (bukti: pengesan 15/15 + gate 6/6), atau saya kurangkan penekanan & pusat viva pada teras deterministik?'],
+    ['Q2 · Adakah lapisan risiko dalam skop?', 'Proposal menetapkan algoritma skor kepercayaan yang telus. Terima Lapisan Risiko (enjin peraturan) sebagai penambahbaikan luar skop (bukti: pengesan 15/15 + gate 6/6), atau saya kurangkan penekanan & pusat viva pada teras deterministik?'],
     ['Q3 · Jurang liputan', 'mana satu wajib untuk viva: round-trip ToyyibPay sebenar, emel, gerbang penjual belum sah, atau UI mudah alih/aksesibiliti?'],
     ['Q4 · Skop code-freeze', 'Setuju beku setelah 4 keputusan ini? Calon freeze: dokumen UAT lengkap, semua regresi hijau; tinggal polish sahaja.'],
 ];
@@ -357,7 +357,7 @@ foreach ($qs as $i => $q) {
     ], ['color' => $i % 2 === 0 ? 'BBD8DB' : 'EED9BC', 'wPt' => 1]);
 }
 $S[] = ['els' => $els, 'bg' => C_BG, 'notes' =>
-    '5 minit — slide paling penting. Q1: keputusan reka bentuk perniagaan. Q2: skop AI — proposal tak sebut AI, terima sebagai penambahbaikan atau kurangkan penekanan. Q3: skop pengujian akhir. Q4: garis masa. Minta keputusan SV dicatat; jangan tamat sesi tanpa Q2, Q3 dan Q4 dijawab.'];
+    '5 minit — slide paling penting. Q1: keputusan reka bentuk perniagaan. Q2: skop lapisan risiko — proposal tak sebut lapisan ini, terima sebagai penambahbaikan atau kurangkan penekanan. Q3: skop pengujian akhir. Q4: garis masa. Minta keputusan SV dicatat; jangan tamat sesi tanpa Q2, Q3 dan Q4 dijawab.'];
 
 /* 11 — Roadmap ---------------------------------------------------------------- */
 $els = chrome('GARIS MASA', 'Rancangan sehingga viva', 11, $TOTAL);
@@ -409,7 +409,7 @@ $els[] = sh('rect', 0, 0, 1280, 720, C_DARK);
 $els[] = tb(60, 240, 1160, 90, [para([run('Terima kasih — mari bincang 4 keputusan', 38, 'FFFFFF', true)], 'center', 105)]);
 $els[] = sh('line', 540, 350, 200, 1, null, ['color' => C_AMBER, 'wPt' => 2]);
 $els[] = tb(60, 380, 1160, 120, [
-    para([run('Q1 gerbang refund · Q2 ambang AI hold · Q3 skop ujian viva · Q4 code-freeze', 15, C_ONDARK)], 'center', 130, 10),
+    para([run('Q1 gerbang refund · Q2 ambang tahanan risiko · Q3 skop ujian viva · Q4 code-freeze', 15, C_ONDARK)], 'center', 130, 10),
     para([run('TrustMart · konsultasi supervisor · Okt 2026', 12, C_LIGHT)], 'center', 120),
 ]);
 $S[] = ['els' => $els, 'bg' => C_DARK, 'notes' =>

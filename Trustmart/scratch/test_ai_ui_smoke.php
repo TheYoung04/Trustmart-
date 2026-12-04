@@ -68,7 +68,7 @@ check("catalogue aiBadge() present", strpos($body, 'function aiBadge') !== false
 $pid = (int)($argv[1] ?? 1);
 [$code, $body] = http("$base/product.php?id=$pid", null, $c);
 check("product.php renders (200) for id=$pid", $code === 200 && strpos($body, 'Fatal error') === false, $pass, $fail);
-$hasAi = (strpos($body, 'Lapisan AI') !== false || strpos($body, 'ai_risk') !== false || strpos($body, '🛡') !== false);
+$hasAi = (strpos($body, 'Lapisan Risiko') !== false || strpos($body, 'ai_risk') !== false || strpos($body, '🛡') !== false);
 check("product.php shows AI layer content or badge", $hasAi, $pass, $fail);
 
 // ── Seller ───────────────────────────────────────────────────

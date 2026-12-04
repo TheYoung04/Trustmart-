@@ -132,9 +132,9 @@ function ai_trust_hold_notice_html(array $ai): string
     $risk = (int) round((float) $ai['fraud_risk']);
     return '<div style="font-size:13px;color:var(--red);padding:12px;background:var(--red-bg);'
          . 'border-radius:var(--r)" role="alert">'
-         . '<strong>Penjual ini sedang disiasat oleh pentadbir (Lapisan AI).</strong>'
+         . '<strong>Penjual ini sedang disiasat oleh pentadbir (Lapisan Risiko).</strong>'
          . '<div style="font-size:12px;color:var(--ink2);margin-top:6px">'
-         . 'Risiko penipuan dikesan AI: tinggi (' . $risk . '%). Pesanan baharu dihalang sementara '
+         . 'Risiko penipuan dikesan automatik: tinggi (' . $risk . '%). Pesanan baharu dihalang sementara '
          . '— pilih penjual lain atau cuba lagi kemudian.'
          . '</div></div>';
 }
@@ -189,10 +189,10 @@ function ai_trust_badge_html(array $ai): string
     $color = $risk >= 50 ? 'var(--red)' : 'var(--gold)';
     $label = $adj < 0 ? '&minus;' . number_format(abs($adj), 0) : '&#9888;';
     $title = $adj < 0
-        ? 'Lapisan AI mengesan isyarat risiko — skor diselaraskan ' . number_format($adj, 0) . ' mata daripada skor asas.'
-        : 'Lapisan AI mengesan risiko penipuan yang perlu dipantau.';
+        ? 'Lapisan risiko mengesan isyarat risiko — skor diselaraskan ' . number_format($adj, 0) . ' mata daripada skor asas.'
+        : 'Lapisan risiko mengesan risiko penipuan yang perlu dipantau.';
     return '<span title="' . $title . '" '
-        . 'style="font-size:11px;color:' . $color . ';font-weight:600">🛡 AI ' . $label . '</span>';
+        . 'style="font-size:11px;color:' . $color . ';font-weight:600">🛡 Risiko ' . $label . '</span>';
 }
 
 /**
@@ -248,12 +248,12 @@ function ai_trust_detail_html(array $ai): string
 {
     if (empty($ai)) {
         return '<div style="font-size:12px;color:var(--ink3);margin-top:10px">'
-            . 'Lapisan AI belum dikira untuk profil ini.</div>';
+            . 'Lapisan risiko belum dikira untuk profil ini.</div>';
     }
-    $ver = htmlspecialchars((string)($ai['ai_model_version'] ?? ''), ENT_QUOTES, 'UTF-8');
+    $ver = htmlspecialchars(str_replace('TM-AI', 'TM-RISK', (string)($ai['ai_model_version'] ?? '')), ENT_QUOTES, 'UTF-8');
     $html = '<div style="margin-top:16px;padding:14px;background:var(--cream);border-radius:var(--r)">'
         . '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">'
-        . '<strong style="font-size:13px">🛡 AI Trust Layer</strong>'
+        . '<strong style="font-size:13px">🛡 Analisis Risiko</strong>'
         . '<span style="font-size:11px;color:var(--ink3)">' . $ver . '</span></div>';
 
     $risk = (int) $ai['fraud_risk'];
@@ -272,7 +272,7 @@ function ai_trust_detail_html(array $ai): string
             ? 'Pembelian baharu daripada penjual ini <b>dihalang sementara</b> — admin PTU perlu menyemak dahulu.'
             : 'Pembelian <b>dibenarkan</b> — admin PTU telah menyemak dan <b>menarik balik penahanan</b>'
                 . ai_trust_release_text($ai)
-                . '. Amaran risiko AI di atas masih kekal dalam rekod.';
+                . '. Amaran risiko di atas masih kekal dalam rekod.';
     } elseif ($risk >= 25) {
         $forYou = 'Anda <b>masih boleh membeli</b>, tetapi berwaspada — jangan bayar di luar TrustMart.';
     } else {
@@ -284,15 +284,15 @@ function ai_trust_detail_html(array $ai): string
     $base = isset($ai['score']) ? (float) $ai['score'] : null;
     $scoreLine = $base !== null
         ? 'Skor: ' . number_format($base, 1) . ' (asas) − ' . number_format(abs((float)$ai['ai_adjustment']), 1)
-            . ' (potongan AI) = <b>' . number_format((float)$ai['ai_trust_score'], 1) . '/100</b>'
-        : 'Skor AI: <b>' . number_format((float)$ai['ai_trust_score'], 1) . '/100</b>';
+            . ' (potongan risiko) = <b>' . number_format((float)$ai['ai_trust_score'], 1) . '/100</b>'
+        : 'Skor risiko: <b>' . number_format((float)$ai['ai_trust_score'], 1) . '/100</b>';
 
     $html .= '<div style="font-size:12px;color:var(--ink2);margin-bottom:4px">'
         . 'Risiko penipuan: <b style="color:' . $riskColor . '">' . $riskLabel . ' — ' . $risk . '%</b> · ' . $scoreLine . '</div>'
         . '<div style="font-size:12px;color:var(--ink2);margin-bottom:8px">'
         . '<b>Maksudnya untuk anda:</b> ' . $forYou . '</div>'
         . '<div style="font-size:11px;color:var(--ink3);margin-bottom:8px">'
-        . 'Amaran AI ini <b>tidak mengubah skor asas</b> penjual — keputusan sebenar berada di tangan pentadbir.</div>';
+        . 'Amaran risiko ini <b>tidak mengubah skor asas</b> penjual — keputusan sebenar berada di tangan pentadbir.</div>';
 
     if (!empty($ai['signals'])) {
         $html .= '<ul style="margin:6px 0 0;padding-left:18px;font-size:12px;color:var(--ink2)">';

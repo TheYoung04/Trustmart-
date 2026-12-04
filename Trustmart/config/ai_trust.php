@@ -20,7 +20,7 @@
 require_once __DIR__ . '/env.php';
 
 if (!defined('AI_TRUST_MODEL_VERSION')) {
-    define('AI_TRUST_MODEL_VERSION', 'TM-AI-1.0');
+    define('AI_TRUST_MODEL_VERSION', 'TM-RISK-1.0');
 }
 
 // Master switch. When false, the AI layer is skipped entirely and the

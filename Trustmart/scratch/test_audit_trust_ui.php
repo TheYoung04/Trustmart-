@@ -75,7 +75,7 @@ if (AI_TRUST_ENABLED && $THR <= 100) {
 /* ══════════════════════════════════════════════════════════════════════════
    #3b — score freshness invariants + write-path wiring
    ══════════════════════════════════════════════════════════════════════════ */
-echo "\n== #3b: kesegaran skor AI + wiring tulis ==\n";
+echo "\n== #3b: kesegaran skor risiko + wiring tulis ==\n";
 $impossible = (int) $pdo->query("SELECT COUNT(*) FROM trust_profiles
     WHERE ai_trust_score IS NOT NULL
       AND ABS(ai_trust_score - (score + ai_adjustment)) > 0.05")->fetchColumn();
