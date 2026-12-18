@@ -101,7 +101,7 @@ try {
     echo "\n== L6: confirm_cash_payment upsert (legacy order without row) ==\n";
     check("precondition: no cash_payments row exists", (int)$before===0, $pass,$fail, "count=$before");
     [$c,$b]=http("$base/dashboard/seller.php?action=confirm_cash_payment",
-        ['transaction_id'=>$txnLeg,'amount_received'=>'10.00','payment_method_detail'=>'Hand-to-hand','seller_notes'=>'L6 upsert test','_csrf_token'=>$tokS],
+        ['transaction_id'=>$txnLeg,'confirm_order'=>1,'amount_received'=>'0.01','_csrf_token'=>$tokS],
         ['X-CSRF-Token: '.$tokS],$S);
     $after=$pdo->query("SELECT confirmed_by_seller,amount_received FROM cash_payments WHERE transaction_id=$txnLeg")->fetch(PDO::FETCH_ASSOC);
     check("confirm accepted (200 success)", $c===200 && (json_decode($b,true)['success']??false), $pass,$fail, substr($b,0,120));

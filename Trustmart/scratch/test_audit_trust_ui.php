@@ -142,7 +142,7 @@ $ja = json_decode($ga, true);
 check("get_analytics berjaya", is_array($ja) && ($ja['success'] ?? false) && isset($ja['top_sellers']), substr($ga, 0, 60));
 
 // Independent truth: seller name => (coalesce shown everywhere, legacy mirror).
-$rows = $pdo->query("SELECT u.full_name, COALESCE(tp.ai_trust_score, tp.score, 0) AS coalesce_score, u.trust_score AS legacy
+$rows = $pdo->query("SELECT u.full_name, GREATEST(0, LEAST(100, tp.score + IF(tp.ai_trust_score IS NULL, 0, COALESCE(tp.ai_adjustment,0)))) AS coalesce_score, u.trust_score AS legacy
     FROM users u JOIN trust_profiles tp ON tp.user_id=u.user_id AND tp.profile_role='penjual'")->fetchAll(PDO::FETCH_ASSOC);
 $by_name = [];
 foreach ($rows as $r) { $by_name[$r['full_name']] = $r; }

@@ -47,20 +47,20 @@ function ai_heuristic_review_credibility(string $comment, int $rating): array
     $norm = ai_normalize_text($comment);
 
     if ($norm === '') {
-        return [60, 'empty review, no textual evidence'];
+        return [70, 'no textual evidence'];
     }
 
     $words = preg_split('/[\s,!.]+/u', $norm, -1, PREG_SPLIT_NO_EMPTY) ?: [];
     $wc = count($words);
 
-    if ($wc <= 2)      { $cred -= 25; $reasons[] = 'very low effort'; }
-    elseif ($wc >= 15) { $cred += 20; $reasons[] = 'detailed'; }
+    // Brevity alone is neutral. Only independent warning signs lower credibility.
+    if ($wc >= 15) { $cred += 20; $reasons[] = 'detailed'; }
     elseif ($wc >= 6)  { $cred += 10; $reasons[] = 'some detail'; }
 
-    // Generic-only content
+    // Repeated generic tokens, e.g. "good good", still indicate possible spam.
     $meaningful = array_diff($words, AI_GENERIC_TOKENS);
-    if ($wc > 0 && $wc <= 4 && count($meaningful) === 0) {
-        $cred -= 20; $reasons[] = 'generic wording only';
+    if ($wc >= 2 && $wc <= 4 && !$meaningful && count(array_unique($words)) < $wc) {
+        $cred -= 20; $reasons[] = 'repeated generic wording';
     }
 
     // Sentiment vs star mismatch
@@ -170,29 +170,18 @@ function ai_score_review(PDO $pdo, int $reviewId, string $comment, int $rating, 
  * A mutual partner is someone who BOTH bought from and sold to this user.
  * Returns [risk 0-100, reason string, mutualCount, partnerCount].
  */
-function ai_detect_circular_trading(PDO $pdo, int $userId): array
+function ai_detect_circular_trading(PDO $pdo, int $userId, ?string $cutoff=null): array
 {
-    $mutual = $pdo->prepare(
-        "SELECT COUNT(*) FROM (
-            SELECT a.partner FROM
-              (SELECT buyer_id AS partner FROM transactions WHERE seller_id = :u1 GROUP BY buyer_id) a
-            JOIN
-              (SELECT seller_id AS partner FROM transactions WHERE buyer_id = :u2 GROUP BY seller_id) b
-              ON a.partner = b.partner
-        ) m"
-    );
-    $mutual->execute([':u1' => $userId, ':u2' => $userId]);
-    $mutualCount = (int) $mutual->fetchColumn();
-
-    $partners = $pdo->prepare(
-        "SELECT COUNT(DISTINCT cp) FROM (
-            SELECT buyer_id AS cp FROM transactions WHERE seller_id = :u AND buyer_id <> :u2
-            UNION
-            SELECT seller_id AS cp FROM transactions WHERE buyer_id = :u3 AND seller_id <> :u4
-        ) x"
-    );
-    $partners->execute([':u'=>$userId, ':u2'=>$userId, ':u3'=>$userId, ':u4'=>$userId]);
-    $partnerCount = (int) $partners->fetchColumn();
+    // Both the denominator and reciprocal pairs use the same paid outcomes.
+    $stmt = $pdo->prepare("SELECT COUNT(*), COALESCE(SUM(directions=2),0) FROM (
+        SELECT IF(seller_id=?,buyer_id,seller_id) partner, COUNT(DISTINCT seller_id) directions
+        FROM transactions WHERE (seller_id=? OR buyer_id=?) AND seller_id<>buyer_id
+          AND status='Selesai' AND payment_status IN ('paid','paid_cash')
+          AND completed_at>=COALESCE(?,NOW()-INTERVAL 90 DAY)
+        GROUP BY partner
+    ) partners");
+    $stmt->execute([$userId,$userId,$userId,$cutoff]);
+    [$partnerCount,$mutualCount] = array_map('intval',$stmt->fetch(PDO::FETCH_NUM));
 
     $risk = 0.0;
     $reason = '';
@@ -208,12 +197,12 @@ function ai_detect_circular_trading(PDO $pdo, int $userId): array
  * Capability #3: scam / off-platform language in this user's chat messages.
  * Returns [risk 0-100, hitCount, reason].
  */
-function ai_chat_scam_signals(PDO $pdo, int $userId): array
+function ai_chat_scam_signals(PDO $pdo, int $userId, ?string $cutoff=null): array
 {
     $stmt = $pdo->prepare(
-        "SELECT message_text FROM messages WHERE sender_id = ? ORDER BY created_at DESC LIMIT 500"
+        "SELECT message_text FROM messages WHERE sender_id = ? AND created_at>=COALESCE(?,NOW()-INTERVAL 90 DAY) ORDER BY created_at DESC LIMIT 500"
     );
-    $stmt->execute([$userId]);
+    $stmt->execute([$userId,$cutoff]);
     $hits = 0;
     foreach ($stmt->fetchAll(PDO::FETCH_COLUMN) as $text) {
         foreach (AI_SCAM_PATTERNS as $p) {
@@ -245,7 +234,15 @@ function ai_refresh_user(PDO $pdo, int $userId, string $role, ?int &$llmBudget):
     $totalPenalty = 0.0;
 
     // ── Circular trading (both roles) ──
-    [$cRisk, $cReason, $mutual, $partners] = ai_detect_circular_trading($pdo, $userId);
+    // Match the role's rolling trust window, including its sparse-history fallback.
+    $side = $role === 'penjual' ? 'seller' : 'buyer';
+    $window = $pdo->prepare("SELECT IF(EXISTS(SELECT 1 FROM tm_{$side}_events
+        WHERE {$side}_id=? AND ((status='Selesai' AND completed_at>=NOW()-INTERVAL 90 DAY)
+        OR (status='Dibatalkan' AND cancelled_at>=NOW()-INTERVAL 90 DAY))),
+        NOW()-INTERVAL 90 DAY,'1970-01-01 00:00:00')");
+    $window->execute([$userId]);
+    $cutoff = $window->fetchColumn();
+    [$cRisk, $cReason, $mutual, $partners] = ai_detect_circular_trading($pdo, $userId, $cutoff);
     if ($cRisk > 0) {
         $pen = AI_W_CIRCULAR * ($cRisk / 100.0) * ai_dampen($mutual + 1);
         $totalPenalty += $pen;
@@ -257,9 +254,11 @@ function ai_refresh_user(PDO $pdo, int $userId, string $role, ?int &$llmBudget):
     $meanCred = null;
     if ($role === 'penjual') {
         $revs = $pdo->prepare(
-            "SELECT review_id, COALESCE(comment,'') AS comment, rating FROM reviews WHERE seller_id=?"
+            "SELECT review_id, COALESCE(comment,'') AS comment, rating FROM reviews rv
+             JOIN transactions t ON t.transaction_id=rv.transaction_id
+             WHERE rv.seller_id=? AND t.status='Selesai' AND t.completed_at>=?"
         );
-        $revs->execute([$userId]);
+        $revs->execute([$userId,$cutoff]);
         $rows = $revs->fetchAll(PDO::FETCH_ASSOC);
 
         $count = count($rows);
@@ -293,7 +292,7 @@ function ai_refresh_user(PDO $pdo, int $userId, string $role, ?int &$llmBudget):
     }
 
     // ── Chat scam language (both roles) ──
-    [$sRisk, $sHits, $sReason] = ai_chat_scam_signals($pdo, $userId);
+    [$sRisk, $sHits, $sReason] = ai_chat_scam_signals($pdo, $userId, $cutoff);
     if ($sRisk > 0) {
         $pen = AI_W_SCAM_CHAT * ($sRisk / 100.0) * ai_dampen($sHits);
         $totalPenalty += $pen;

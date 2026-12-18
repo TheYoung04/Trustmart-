@@ -105,7 +105,7 @@ if (isset($_GET['action'])) {
                 $pdo->prepare(
                     'UPDATE payments
                         SET status = \'failed\',
-                            gateway_response = ?
+                            gateway_response = COALESCE(gateway_response, ?)
                       WHERE transaction_id = ?
                         AND status = \'pending\''
                 )->execute([
@@ -121,9 +121,9 @@ if (isset($_GET['action'])) {
                 // Return stock only after the locked status transition succeeds.
                 $pdo->prepare(
                     'UPDATE products
-                        SET stock = stock + ?, sold_count = GREATEST(sold_count - ?, 0)
+                        SET stock = stock + ?
                       WHERE product_id = ?'
-                )->execute([$txn['quantity'], $txn['quantity'], $txn['product_id']]);
+                )->execute([$txn['quantity'], $txn['product_id']]);
 
                 // Refund only for orders actually paid online. process_payment_refund()
                 // owns ALL refund state and flips transactions.payment_status to
@@ -236,9 +236,11 @@ if (isset($_GET['action'])) {
                 $pdo->beginTransaction();
 
                 $stmt = $pdo->prepare(
-                    'SELECT transaction_id, status
+                    'SELECT transaction_id, seller_id, status
                        FROM transactions
                       WHERE transaction_id = ? AND buyer_id = ?
+                        AND NOT EXISTS (SELECT 1 FROM return_shipments r WHERE r.transaction_id=transactions.transaction_id)
+                       AND NOT EXISTS (SELECT 1 FROM disputes d WHERE d.transaction_id=transactions.transaction_id AND d.settlement_status=\'queued\')
                       FOR UPDATE'
                 );
                 $stmt->execute([$txn_id, $user['user_id']]);
@@ -261,6 +263,10 @@ if (isset($_GET['action'])) {
                 )->execute(['Selesai', $txn_id]);
 
                 $pdo->commit();
+                // Completion changes both baselines. Refresh after commit so a
+                // risk worker failure cannot undo receipt confirmation.
+                ai_trust_refresh_after_write($pdo, (int) $txn['seller_id'], 'penjual');
+                ai_trust_refresh_after_write($pdo, $buyer_id, 'pembeli');
                 echo json_encode([
                     'success' => true,
                     'message' => 'Pesanan ditanda selesai. Sila berikan ulasan!',
@@ -337,7 +343,7 @@ if (isset($_GET['action'])) {
                 // The after_review_insert trigger fires automatically here,
                 // recalculating the seller's trust score in the database.
                 //
-                // The AI layer sits on top of that baseline, so the review has to
+                // The risk layer sits on top of that baseline, so the review has to
                 // recompute it too or the score buyers see stays frozen at the last
                 // cron run (audit #3b). Best-effort by design: the review is already
                 // saved and must not be failed by a scoring problem.
@@ -378,7 +384,9 @@ if (isset($_GET['action'])) {
                 $severity = 'Sederhana';
             }
 
+            require_once __DIR__ . '/../includes/dispute_photo.php';
             try {
+                $photo = dispute_photo_jpeg($_FILES['photo'] ?? null);
                 $pdo->beginTransaction();
 
                 // Lock the parent transaction so concurrent submissions for
@@ -428,12 +436,23 @@ if (isset($_GET['action'])) {
                     'Terbuka'
                 ]);
 
+                if ($photo !== null) {
+                    $id = (int)$pdo->lastInsertId();
+                    $save = $pdo->prepare('INSERT INTO dispute_photos (dispute_id, jpeg) VALUES (?, ?)');
+                    $save->bindValue(1, $id, PDO::PARAM_INT);
+                    $save->bindValue(2, $photo, PDO::PARAM_LOB);
+                    $save->execute();
+                }
+
                 $pdo->commit();
                 echo json_encode([
                     'success' => true,
                     'message' => 'Aduan berjaya dihantar dan sedang disemak oleh pentadbir PTU.',
                 ]);
-            } catch (PDOException $e) {
+            } catch (InvalidArgumentException $e) {
+                http_response_code(422);
+                echo json_encode(['success' => false, 'message' => $e->getMessage()]);
+            } catch (Throwable $e) {
                 if ($pdo->inTransaction()) {
                     $pdo->rollBack();
                 }
@@ -490,7 +509,7 @@ if (isset($_GET['action'])) {
             $order = match($sort) {
                 'harga-asc'   => 'p.price ASC',
                 'harga-desc'  => 'p.price DESC',
-                'trust-desc'  => 'COALESCE(tp.ai_trust_score, tp.score, 0) DESC',
+                'trust-desc'  => TRUST_CURRENT_SQL . ' DESC',
                 default       => 'p.created_at DESC',
             };
 
@@ -507,7 +526,7 @@ if (isset($_GET['action'])) {
                            u.full_name AS seller_name,
                            u.is_verified,
                            tp.score AS trust_baseline, tp.evidence_units AS trust_evidence,
-                           tp.ai_trust_score, tp.ai_adjustment, tp.fraud_risk, tp.ai_hold
+                           " . TRUST_ADJUSTED_SQL . " AS ai_trust_score, tp.ai_adjustment, tp.fraud_risk, tp.ai_hold
                       FROM products p
                       JOIN users u ON p.seller_id = u.user_id
                  LEFT JOIN trust_profiles tp ON tp.user_id = p.seller_id AND tp.profile_role = 'penjual'
@@ -571,11 +590,12 @@ if (isset($_GET['action'])) {
                 "SELECT t.transaction_id, t.status, t.total_amount,
                         t.payment_method, t.payment_type, t.payment_status, 
                         t.paid_at, t.payment_reference, t.created_at,
-                        p.name AS product_name, p.category, p.image_path,
+                        t.item_name AS product_name, t.item_category AS category, t.returned_amount, t.approved_amount, p.image_path,
                         u.full_name AS seller_name,
                         r.rating, r.review_id,
-                        d.dispute_id, d.status AS dispute_status
-                   FROM transactions t
+                        d.dispute_id, d.status AS dispute_status,
+                        EXISTS(SELECT 1 FROM return_shipments rs WHERE rs.transaction_id=t.transaction_id) AS has_return
+                   FROM order_totals t
                    JOIN products p ON t.product_id = p.product_id
                    JOIN users    u ON t.seller_id  = u.user_id
               LEFT JOIN reviews  r ON r.transaction_id = t.transaction_id
@@ -634,11 +654,12 @@ $stmt = $pdo->prepare(
     'SELECT t.transaction_id, t.status, t.total_amount,
             t.payment_method, t.payment_type, t.payment_status,
             t.paid_at, t.payment_reference, t.created_at,
-            p.name AS product_name, p.category, p.image_path,
+            t.item_name AS product_name, t.item_category AS category, t.returned_amount, t.approved_amount, p.image_path,
             u.full_name AS seller_name,
             r.rating, r.review_id,
-            d.dispute_id, d.status AS dispute_status
-       FROM transactions t
+            d.dispute_id, d.status AS dispute_status,
+                        EXISTS(SELECT 1 FROM return_shipments rs WHERE rs.transaction_id=t.transaction_id) AS has_return
+       FROM order_totals t
        JOIN products p ON t.product_id = p.product_id
        JOIN users    u ON t.seller_id  = u.user_id
   LEFT JOIN reviews  r ON r.transaction_id = t.transaction_id
@@ -673,7 +694,7 @@ $stmt = $pdo->prepare(
             p.price, p.stock, p.image_path,
             u.full_name AS seller_name, u.is_verified,
             tp.score AS trust_baseline, tp.evidence_units AS trust_evidence,
-            tp.ai_trust_score, tp.ai_adjustment, tp.fraud_risk, tp.ai_hold
+            ' . TRUST_ADJUSTED_SQL . ' AS ai_trust_score, tp.ai_adjustment, tp.fraud_risk, tp.ai_hold
        FROM products p
        JOIN users u ON p.seller_id = u.user_id
   LEFT JOIN trust_profiles tp ON tp.user_id = p.seller_id AND tp.profile_role = \'penjual\'
@@ -871,6 +892,11 @@ function trust_color(float $score): string {
                    margin-top:20px; padding-top:16px;
                    border-top:1px solid var(--cream2); }
 
+    #dispute-modal .modal { max-height:90vh; overflow-y:auto; }
+    #dispute-photo { width:100%; font:inherit; font-size:12px; }
+    #dispute-photo::file-selector-button { background:var(--cream); border:1px solid var(--cream3);
+        padding:8px 12px; border-radius:8px; cursor:pointer; margin-right:10px; }
+    #photo-preview { max-width:100%; max-height:155px; border-radius:8px; margin:10px 0; }
     .star-row   { display:flex; gap:6px; justify-content:center; margin:16px 0; }
     .star       { font-size:28px; cursor:pointer; color:var(--cream3); transition:.1s; }
     .star.on    { color:var(--gold); }
@@ -1112,12 +1138,13 @@ function trust_color(float $score): string {
                 <?php
                 // One number per card, unified with the product page and chat
                 // header: "Baharu" until the seller has real evidence, then the
-                // AI-adjusted score (worker) or the Bayesian baseline. The AI
+                // risk-adjusted score (worker) or the Bayesian baseline. The risk
                 // badge only appears when the layer actually diverged.
                 ?>
                 <span><?= htmlspecialchars($p['seller_name']) ?></span>
                 <?= ai_trust_badge_html([
                     'ai_trust_score' => $p['ai_trust_score'],
+                    'evidence_units' => $p['trust_evidence'] ?? 0,
                     'ai_adjustment'  => $p['ai_adjustment'] ?? 0,
                     'fraud_risk'     => (float) $p['fraud_risk'],
                 ]) ?>
@@ -1141,6 +1168,7 @@ function trust_color(float $score): string {
 
       <!-- ── TAB: PESANAN SAYA ─────────────────────────────── -->
       <div id="tab-pesanan" style="display:none">
+        <?php $returnView = 'buyer'; require __DIR__ . '/../includes/return_panel.php'; ?>
         <div style="font-family:'DM Serif Display',serif;font-size:20px;
                     margin-bottom:6px">Pesanan Saya</div>
         <div style="font-size:12px;color:var(--ink3);margin-bottom:20px">
@@ -1185,6 +1213,13 @@ function trust_color(float $score): string {
               <div style="font-size:13px;font-weight:500;
                           white-space:nowrap;overflow:hidden;text-overflow:ellipsis">
                 <?= htmlspecialchars($o['product_name']) ?>
+                    <?php if ($o['returned_amount'] > 0 || $o['approved_amount'] > 0):
+                        $refund = $o['approved_amount'] ?? $o['returned_amount']; ?>
+                      <div style="font-size:12px;white-space:normal">
+                        <?= $o['approved_amount'] ? 'Bayaran balik diluluskan' : ($refund < $o['total_amount'] ? 'Bayaran balik sebahagian selesai' : 'Bayaran balik penuh selesai') ?>
+                        RM <?= number_format($refund,2) ?> · Baki selepas pulangan RM <?= number_format($o['total_amount']-$refund,2) ?>
+                      </div>
+                    <?php endif ?>
               </div>
               <div style="font-size:11px;color:var(--ink3);margin-top:2px">
                 Penjual: <?= htmlspecialchars($o['seller_name']) ?>
@@ -1204,7 +1239,9 @@ function trust_color(float $score): string {
                     <span class="badge badge-red" style="font-size:10px">
                       Belum Bayar
                     </span>
-                  <?php elseif ($o['payment_status'] === 'pending'): ?>
+                  <?php elseif ($o['payment_status'] === 'failed'): ?>
+                          <span class="badge badge-red">Pembayaran gagal</span>
+                        <?php elseif ($o['payment_status'] === 'pending'): ?>
                     <span class="badge badge-gold" style="font-size:10px">
                       ⏳ Menunggu
                     </span>
@@ -1249,14 +1286,12 @@ function trust_color(float $score): string {
                     Batalkan
                   </button>
                   <a href="../receipt.php?txn=<?= $o['transaction_id'] ?>" class="btn btn-sm" style="text-decoration:none" target="_blank">📄 Lihat Resit</a>
+                <?php elseif ((!empty($o['has_return']) || !empty($o['approved_amount'])) && $o['status'] === 'Disahkan'): ?>
+                  <span>Dalam penyelesaian PTU</span>
                 <?php elseif ($o['status'] === 'Disahkan'): ?>
                   <button class="btn btn-primary btn-sm"
                     onclick="confirmReceived(<?= $o['transaction_id'] ?>)">
                     Sahkan Penerimaan
-                  </button>
-                  <button class="btn btn-danger btn-sm"
-                    onclick="cancelOrder(<?= $o['transaction_id'] ?>)">
-                    Batalkan
                   </button>
                   <?php if (empty($o['dispute_id'])): ?>
                     <button class="btn btn-sm" style="border-color:var(--red);color:var(--red);"
@@ -1400,6 +1435,20 @@ function trust_color(float $score): string {
       <textarea class="inp" id="dispute-description" placeholder="Jelaskan masalah anda secara terperinci..."></textarea>
     </div>
 
+    <div class="form-group">
+      <label for="dispute-photo" style="display:block;font-size:13px;font-weight:500">Gambar bukti (pilihan)</label>
+      <p id="photo-help" style="font-size:12px;color:var(--ink3);margin:5px 0 10px">
+        Lampirkan satu gambar masalah pada barang. JPG, PNG atau WebP sehingga 5 MB.
+        Hanya pentadbir PTU boleh melihatnya.
+      </p>
+      <input type="file" id="dispute-photo" accept="image/jpeg,image/png,image/webp" aria-describedby="photo-help">
+      <div id="photo-selection" hidden>
+        <img id="photo-preview" alt="Pratonton gambar bukti"><br>
+        <button type="button" class="btn btn-sm" onclick="clearDisputePhoto()">Buang gambar</button>
+      </div>
+      <div id="photo-error" role="alert" style="color:var(--red);font-size:12px;margin-top:6px"></div>
+    </div>
+
     <div class="modal-footer">
       <button class="btn" onclick="closeDisputeModal()">Batal</button>
       <button class="btn btn-primary" id="dispute-submit-btn" onclick="submitDispute()">Hantar Aduan</button>
@@ -1455,6 +1504,8 @@ function renderPagination(containerId, currentPage, totalPages, totalCount, onPa
 }
 
 // ── Tab switching ─────────────────────────────────────────────
+<?= notify_js('notif') ?>
+
 function showTab(name) {
   document.getElementById('tab-explore').style.display  = name==='explore' ? 'block' : 'none';
   document.getElementById('tab-pesanan').style.display  = name==='pesanan' ? 'block' : 'none';
@@ -1470,6 +1521,7 @@ function showTab(name) {
     stopChatPolling();
   }
   if (name === 'pesanan') {
+    reloadItemReturns();
     loadBuyerOrders(currentOrderStatus, currentOrderPage);
   }
 }
@@ -1542,16 +1594,17 @@ function renderOrdersList(orders) {
     }[o.status] || 'badge-gray';
 
     let buttons = '';
-    if (o.status === 'Menunggu' && o.payment_type === 'online' && o.payment_status === 'unpaid') {
+    if (o.status === 'Menunggu' && o.payment_type === 'online' && ['unpaid','pending','failed'].includes(o.payment_status)) {
       buttons = `
-        <a href="../payment/pay.php?txn=${o.transaction_id}" class="btn btn-primary btn-sm" style="text-decoration:none">💳 Bayar Sekarang</a>
+        <a href="../payment/pay.php?txn=${o.transaction_id}" class="btn btn-primary btn-sm" style="text-decoration:none">${({unpaid:'💳 Bayar Sekarang',pending:'▶️ Teruskan Pembayaran',failed:'🔁 Cuba Semula Pembayaran'})[o.payment_status]}</a>
         <button class="btn btn-danger btn-sm" onclick="cancelOrder(${o.transaction_id})">Batalkan</button>
         <a href="../receipt.php?txn=${o.transaction_id}" class="btn btn-sm" style="text-decoration:none" target="_blank">📄 Lihat Resit</a>
       `;
+    } else if ((Number(o.has_return) || Number(o.approved_amount)) && o.status === 'Disahkan') {
+      buttons = '<span>Dalam penyelesaian PTU</span>';
     } else if (o.status === 'Disahkan') {
       buttons = `
         <button class="btn btn-primary btn-sm" onclick="confirmReceived(${o.transaction_id})">Sahkan Penerimaan</button>
-        <button class="btn btn-danger btn-sm" onclick="cancelOrder(${o.transaction_id})">Batalkan</button>
         ${!o.dispute_id ? `<button class="btn btn-sm" style="border-color:var(--red);color:var(--red);" onclick="openDisputeModal(${o.transaction_id})">⚠️ Laporkan Masalah</button>` : ''}
       `;
     } else if (o.status === 'Menunggu') {
@@ -1581,6 +1634,8 @@ function renderOrdersList(orders) {
         paymentBadge = '<span class="badge badge-green" style="font-size:10px">✓ Dibayar</span>';
       } else if (o.payment_status === 'unpaid') {
         paymentBadge = '<span class="badge badge-red" style="font-size:10px">Belum Bayar</span>';
+      } else if (o.payment_status === 'failed') {
+        paymentBadge = '<span class="badge badge-red">Pembayaran gagal</span>';
       } else if (o.payment_status === 'pending') {
         paymentBadge = '<span class="badge badge-gold" style="font-size:10px">⏳ Menunggu</span>';
       }
@@ -1599,6 +1654,9 @@ function renderOrdersList(orders) {
         <div style="flex:1;min-width:0">
           <div style="font-size:13px;font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">
             ${escapeHtml(o.product_name)}
+            ${Number(o.returned_amount) > 0 || Number(o.approved_amount) > 0 ?
+              `<div style="font-size:12px;white-space:normal">${o.approved_amount ? 'Bayaran balik diluluskan' : (Number(o.returned_amount)<Number(o.total_amount) ? 'Bayaran balik sebahagian selesai' : 'Bayaran balik penuh selesai')}
+              RM ${Number(o.approved_amount ?? o.returned_amount).toFixed(2)} · Baki selepas pulangan RM ${(o.total_amount-(o.approved_amount ?? o.returned_amount)).toFixed(2)}</div>` : ''}
           </div>
           <div style="font-size:11px;color:var(--ink3);margin-top:2px">
             Penjual: ${escapeHtml(o.seller_name)} · #${o.transaction_id} · ${new Date(o.created_at).toLocaleDateString('ms-MY', {day:'2-digit',month:'short',year:'numeric'})}
@@ -1711,7 +1769,7 @@ function renderProductGrid(products) {
     </div>`).join('');
 }
 
-// Baseline numeric score for a row (AI-adjusted once the worker has run,
+// Baseline numeric score for a row (risk-adjusted once the worker has run,
 // otherwise the Bayesian profile score). The visible card label comes from
 // the server via trust_display so it stays consistent with product.php/chat.
 function effectiveScore(p) {
@@ -1719,7 +1777,7 @@ function effectiveScore(p) {
     ? parseFloat(p.trust_baseline) : parseFloat(p.ai_trust_score);
 }
 
-// AI Trust Layer badge for catalogue cards. Hidden while the AI agrees with
+// Risk Layer badge for catalogue cards. Hidden while the risk layer agrees with
 // the baseline (no penalty, low risk) — it would just repeat the Trust Score.
 // Only a real divergence (penalty delta / flagged risk) earns a badge.
 // A hold badge is shown whenever the SERVER says the seller is held (audit #2);
@@ -1730,14 +1788,14 @@ function aiBadge(p) {
     ? `<span title="Penjual ini sedang dalam siasatan PTU (Lapisan Risiko) — pesanan baharu dihalang sementara" style="font-size:10px;font-weight:700;color:#fff;background:var(--red);padding:2px 6px;border-radius:8px;white-space:nowrap">🛡 Disiasat PTU</span>`
     : '';
   if (p.ai_trust_score === null || p.ai_trust_score === undefined) return hold;
-  const adj = parseFloat(p.ai_adjustment || 0);
+  const adj = p.trust_has_score ? parseFloat(p.ai_adjustment || 0) : 0;
   const risk = parseFloat(p.fraud_risk || 0);
   if (adj >= 0 && risk < 25) return hold;
   const color = risk >= 50 ? 'var(--red)' : 'var(--gold)';
   const label = adj < 0 ? '\u2212' + Math.abs(adj).toFixed(0) : '\u26a0';
   const title = adj < 0
-    ? `Lapisan risiko mengesan isyarat \u2014 skor dilaras ${adj.toFixed(0)} daripada skor asas.`
-    : 'Lapisan risiko mengesan risiko penipuan yang perlu dipantau.';
+    ? `Skor yang dipaparkan sudah mengambil kira potongan risiko sebanyak ${Math.abs(adj).toFixed(0)} mata.`
+    : 'Lapisan Risiko mengesan risiko penipuan yang perlu dipantau.';
   return `${hold}<span title="${title}" style="font-size:10px;font-weight:600;color:${color}">🛡 Risiko ${label}</span>`;
 }
 
@@ -1753,8 +1811,7 @@ function openProduct(id) {
 async function postAction(action, body) {
   const res  = await fetch(`?action=${action}`, {
     method:  'POST',
-    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-    body:    new URLSearchParams(body),
+    body: body instanceof FormData ? body : new URLSearchParams(body),
   });
   return res.json();
 }
@@ -1830,7 +1887,39 @@ async function submitReview() {
 }
 
 // ── Dispute modal ─────────────────────────────────────────────
+const disputePhoto = document.getElementById('dispute-photo');
+const photoPreview = document.getElementById('photo-preview');
+const photoError = document.getElementById('photo-error');
+
+function clearDisputePhoto() {
+  if (photoPreview.hasAttribute('src')) URL.revokeObjectURL(photoPreview.src);
+  photoPreview.removeAttribute('src');
+  disputePhoto.value = '';
+  document.getElementById('photo-selection').hidden = true;
+  photoError.textContent = '';
+}
+
+disputePhoto.addEventListener('change', () => {
+  if (photoPreview.hasAttribute('src')) URL.revokeObjectURL(photoPreview.src);
+  const file = disputePhoto.files[0];
+  if (!file) return clearDisputePhoto();
+  if (!['image/jpeg','image/png','image/webp'].includes(file.type) || file.size > 5 * 1024 * 1024) {
+    clearDisputePhoto();
+    photoError.textContent = 'Pilih satu gambar JPG, PNG atau WebP sehingga 5 MB.';
+    return;
+  }
+  photoError.textContent = '';
+  photoPreview.src = URL.createObjectURL(file);
+  document.getElementById('photo-selection').hidden = false;
+});
+photoPreview.onerror = () => {
+  if (!photoPreview.hasAttribute('src')) return;
+  clearDisputePhoto();
+  photoError.textContent = 'Gambar tidak boleh dibaca. Pilih gambar lain.';
+};
+
 function openDisputeModal(txn_id) {
+  clearDisputePhoto();
   document.getElementById('dispute-txn-id').value = txn_id;
   document.getElementById('dispute-txn-id-label').textContent = txn_id;
   document.getElementById('dispute-title').value = '';
@@ -1842,6 +1931,7 @@ function openDisputeModal(txn_id) {
 }
 
 function closeDisputeModal() {
+  clearDisputePhoto();
   document.getElementById('dispute-modal').style.display = 'none';
 }
 
@@ -1861,12 +1951,13 @@ async function submitDispute() {
   btn.textContent = 'Menghantar...';
 
   try {
-    const data = await postAction('submit_dispute', {
-      transaction_id: txnId,
-      title: title,
-      description: desc,
-      severity: sev
-    });
+    const form = new FormData();
+    form.set('transaction_id', txnId);
+    form.set('title', title);
+    form.set('description', desc);
+    form.set('severity', sev);
+    if (disputePhoto.files[0]) form.set('photo', disputePhoto.files[0]);
+    const data = await postAction('submit_dispute', form);
 
     showToast(data.message, data.success ? 'success' : 'error');
     if (data.success) {
@@ -2066,51 +2157,7 @@ function selectChatContact(contactId, fullName, trustDisplay, isVerified, trustC
   loadChatMessages(contactId);
 }
 
-async function loadChatMessages(contactId) {
-  if (window.activeContactId !== contactId) return;
-  try {
-    const res = await fetch(`../chat_api.php?action=get_messages&contact_id=${contactId}`);
-    const data = await res.json();
-    if (!data.success) return;
-
-    const streamEl = document.getElementById('chat-messages-stream');
-    if (!data.messages.length) {
-      streamEl.innerHTML = `
-        <div style="margin:auto; text-align:center; color:var(--ink3); font-size:12px;">
-          Mula bersembang mengenai produk. Hantarkan mesej pertama anda di bawah!
-        </div>
-      `;
-      return;
-    }
-
-    const myId = <?= $buyer_id ?>;
-    streamEl.innerHTML = data.messages.map(m => {
-      const isMe = m.sender_id === myId;
-      const align = isMe ? 'align-self: flex-end; background: var(--gold-pale); border-bottom-right-radius: 2px;' : 'align-self: flex-start; background: #fff; border-bottom-left-radius: 2px;';
-      const timeStr = new Date(m.created_at).toLocaleTimeString('ms-MY', { hour: '2-digit', minute: '2-digit', hour12: false });
-      
-      const productCard = m.product_name ? `
-        <a href="../product.php?id=${m.product_id}" style="text-decoration:none; display:block; background:var(--cream2); padding:8px; border-radius:6px; border:1px solid var(--cream3); margin-bottom:6px; font-size:11px; color:var(--ink); text-align:left;">
-          📦 <b>${escapeHtml(m.product_name)}</b><br>
-          <span style="font-weight:600;">RM ${parseFloat(m.product_price).toFixed(2)}</span>
-        </a>
-      ` : '';
-
-      return `
-        <div style="max-width: 70%; padding: 10px 14px; border-radius: 12px; font-size: 13px; color: var(--ink); ${align} box-shadow: 0 1px 2px rgba(0,0,0,0.05);">
-          ${productCard}
-          <div style="white-space: pre-wrap; word-break: break-word; text-align:left;">${escapeHtml(m.message_text)}</div>
-          <div style="font-size: 9px; color: var(--ink4); text-align: right; margin-top: 4px; line-height: 1;">${timeStr}</div>
-        </div>
-      `;
-    }).join('');
-
-    // Scroll to bottom
-    streamEl.scrollTop = streamEl.scrollHeight;
-  } catch (e) {
-    console.error('loadChatMessages error:', e);
-  }
-}
+<?php require __DIR__.'/../includes/chat_history.php'; ?>
 
 async function sendChatMessage() {
   const inputEl = document.getElementById('chat-message-input');
@@ -2258,6 +2305,8 @@ document.addEventListener('DOMContentLoaded', () => {
     const sellerName = params.get('seller_name');
     const productId = parseInt(params.get('product_id'));
     const productName = params.get('product_name');
+    window.activeContactId = sellerId || null;
+    window.activeProductId = productId || null;
     
     showTab('chat');
     if (sellerId) {

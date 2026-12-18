@@ -107,39 +107,26 @@ class ToyyibPayHelper {
         return $this->makeRequest('/index.php/api/getBillTransactions', $data);
     }
     
-    /**
-     * Verify payment from callback
-     * 
-     * @param array $callback_params Parameters from ToyyibPay callback
-     * @return bool True if payment is verified as successful
-     */
-    public function verifyPayment($callback_params) {
-        // Re-check with API to prevent tampering
-        if (!isset($callback_params['billcode'])) {
-            return false;
+    // Validate signed status notifications, including failures with no amount.
+    // A successful capture also needs the matching server-side bill amount.
+    public function verifyPayment($params, $expectedAmount) {
+        $status = (string)($params['status'] ?? '');
+        if (!in_array($status, ['1','2','3','4'], true) || empty($params['order_id'])
+            || !isset($params['refno'], $params['billcode'], $params['hash'])) return false;
+        $expected = md5($this->secret_key . $status . $params['order_id'] . $params['refno'] . 'ok');
+        if (!hash_equals($expected, (string)$params['hash'])) return false;
+        if ($status !== '1') return true;
+
+        $amount = $params['amount'] ?? null;
+        if (!is_numeric($amount) || (float)$amount !== (float)$expectedAmount) return false;
+        foreach ($this->getBillTransactions($params['billcode']) as $txn) {
+            if ((string)($txn['billpaymentStatus'] ?? '') === '1'
+                && is_numeric($txn['billpaymentAmount'] ?? null)
+                && (float)$txn['billpaymentAmount'] === (float)$expectedAmount) return true;
         }
-        
-        $transactions = $this->getBillTransactions($callback_params['billcode']);
-        
-        if (empty($transactions)) {
-            return false;
-        }
-        
-        // Find matching transaction
-        $txn = $transactions[0];
-        
-        // Verify payment is successful (status_id 1 = successful)
-        if (isset($txn['billpaymentStatus']) && $txn['billpaymentStatus'] === '1') {
-            // Verify amount matches
-            if (isset($callback_params['amount']) && 
-                abs(floatval($txn['billpaymentAmount']) - floatval($callback_params['amount'])) < 0.01) {
-                return true;
-            }
-        }
-        
         return false;
     }
-    
+
     /**
      * Request a refund for a paid bill
      * 

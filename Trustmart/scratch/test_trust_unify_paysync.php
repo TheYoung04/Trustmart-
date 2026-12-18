@@ -46,7 +46,7 @@ check('card queries NO LONGER select legacy u.trust_score',
 // a raw occurrence count — that count dropped from 2 to 1 when the featured
 // query stopped pre-sorting by trust, which was the intended change.
 check("sort map orders trust-desc from the AI-adjusted profile",
-    strpos($buyer, "'trust-desc'  => 'COALESCE(tp.ai_trust_score, tp.score, 0) DESC'") !== false, $pass, $fail);
+    strpos($buyer, "'trust-desc'  => TRUST_CURRENT_SQL . ' DESC'") !== false, $pass, $fail);
 check('no ORDER BY falls back to the legacy users.trust_score mirror',
     !preg_match('/ORDER BY[^;{]*u\.trust_score/', $buyer), $pass, $fail);
 check('JS grid renders the server trust_display', strpos($buyer, 'p.trust_display') !== false, $pass, $fail);

@@ -12,6 +12,7 @@
  *   echo ai_trust_detail_html($ai);      // breakdown for the trust modal
  */
 
+require_once __DIR__ . '/trust_score.php';
 require_once __DIR__ . '/ai_trust_engine.php';
 
 /**
@@ -23,7 +24,7 @@ require_once __DIR__ . '/ai_trust_engine.php';
 function ai_trust_fetch(PDO $pdo, int $userId, string $role): array
 {
     $stmt = $pdo->prepare(
-        "SELECT tp.score, tp.ai_trust_score, tp.ai_adjustment, tp.fraud_risk,
+        "SELECT tp.score, tp.evidence_units, " . TRUST_ADJUSTED_SQL . " AS ai_trust_score, tp.ai_adjustment, tp.fraud_risk,
                 tp.review_credibility, tp.ai_flags, tp.ai_model_version,
                 tp.ai_calculated_at, tp.ai_hold, tp.ai_hold_released_at,
                 tp.ai_hold_released_by, rel.full_name AS ai_hold_released_name
@@ -186,11 +187,15 @@ function ai_trust_badge_html(array $ai): string
     if (!AI_TRUST_ENABLED || !ai_trust_diverged($ai)) return '';
     $risk = (int) $ai['fraud_risk'];
     $adj  = (float) ($ai['ai_adjustment'] ?? 0);
+    if (isset($ai['evidence_units']) && !trust_has_evidence($ai)) {
+        if ($risk < 25) return '';
+        $adj = 0;
+    }
     $color = $risk >= 50 ? 'var(--red)' : 'var(--gold)';
     $label = $adj < 0 ? '&minus;' . number_format(abs($adj), 0) : '&#9888;';
     $title = $adj < 0
-        ? 'Lapisan risiko mengesan isyarat risiko — skor diselaraskan ' . number_format($adj, 0) . ' mata daripada skor asas.'
-        : 'Lapisan risiko mengesan risiko penipuan yang perlu dipantau.';
+        ? 'Skor yang dipaparkan sudah mengambil kira potongan risiko sebanyak ' . number_format(abs($adj), 0) . ' mata.'
+        : 'Lapisan Risiko mengesan risiko penipuan yang perlu dipantau.';
     return '<span title="' . $title . '" '
         . 'style="font-size:11px;color:' . $color . ';font-weight:600">🛡 Risiko ' . $label . '</span>';
 }
@@ -230,9 +235,9 @@ function ai_trust_signal_text(string $code, string $value, string $reason): arra
         return ['Minta bayaran luar TrustMart',
             (int)$m[1] . ' mesej chat penjual ini meminta pembeli bayar terus kepadanya (contoh: pindahan bank). Bayaran di luar TrustMart tidak dilindungi — wang mungkin hilang, barang tidak sampai.'];
     }
-    if ($code === 'low_review_credibility' && preg_match('/([\d.]+)\/100 across (\d+)/', $reason, $m)) {
-        return ['Ulasan nampak palsu',
-            (int)$m[2] . ' ulasan untuk penjual ini terlalu pendek atau tidak sepadan dengan bintang yang diberi — berkemungkinan bukan ditulis oleh pembeli sebenar.'];
+    if (in_array($code, ['low_review_credibility', 'review_credibility'], true) && preg_match('/([\d.]+)\/100 across (\d+)/', $reason, $m)) {
+        return ['Kredibiliti ulasan rendah',
+            (int)$m[2] . ' ulasan dinilai. Skor kredibiliti purata ialah ' . (int)round((float)$m[1]) . '/100. Antara faktor yang dinilai ialah pengulangan perkataan dan kesesuaian komen dengan penarafan bintang.'];
     }
     if ($code === 'duplicate_reviews' && preg_match('/(\d+)/', $reason, $m)) {
         return ['Ulasan salin tampal',
@@ -248,7 +253,7 @@ function ai_trust_detail_html(array $ai): string
 {
     if (empty($ai)) {
         return '<div style="font-size:12px;color:var(--ink3);margin-top:10px">'
-            . 'Lapisan risiko belum dikira untuk profil ini.</div>';
+            . 'Lapisan Risiko belum menilai profil ini.</div>';
     }
     $ver = htmlspecialchars(str_replace('TM-AI', 'TM-RISK', (string)($ai['ai_model_version'] ?? '')), ENT_QUOTES, 'UTF-8');
     $html = '<div style="margin-top:16px;padding:14px;background:var(--cream);border-radius:var(--r)">'
@@ -286,6 +291,10 @@ function ai_trust_detail_html(array $ai): string
         ? 'Skor: ' . number_format($base, 1) . ' (asas) − ' . number_format(abs((float)$ai['ai_adjustment']), 1)
             . ' (potongan risiko) = <b>' . number_format((float)$ai['ai_trust_score'], 1) . '/100</b>'
         : 'Skor risiko: <b>' . number_format((float)$ai['ai_trust_score'], 1) . '/100</b>';
+
+    if (isset($ai['evidence_units']) && !trust_has_evidence($ai)) {
+        $scoreLine = 'Skor: <b>Baharu</b>';
+    }
 
     $html .= '<div style="font-size:12px;color:var(--ink2);margin-bottom:4px">'
         . 'Risiko penipuan: <b style="color:' . $riskColor . '">' . $riskLabel . ' — ' . $risk . '%</b> · ' . $scoreLine . '</div>'

@@ -102,10 +102,9 @@ if (!function_exists('expire_stale_order')) {
             // one must give it back or the listing stays short forever.
             $pdo->prepare(
                 'UPDATE products
-                    SET stock = stock + ?,
-                        sold_count = GREATEST(sold_count - ?, 0)
+                    SET stock = stock + ?
                   WHERE product_id = ?'
-            )->execute([$txn['quantity'], $txn['quantity'], $txn['product_id']]);
+            )->execute([$txn['quantity'], $txn['product_id']]);
 
             $pdo->prepare(
                 "UPDATE transactions

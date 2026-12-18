@@ -34,7 +34,7 @@ function chat_contacts(PDO $pdo, int $my_id): array
     $sql = "
         SELECT DISTINCT u.user_id, u.full_name, u.role, u.is_verified, u.verification_status,
                tp.score AS trust_baseline, tp.evidence_units AS trust_evidence,
-               tp.ai_trust_score, tp.ai_adjustment, tp.fraud_risk,
+               " . TRUST_ADJUSTED_SQL . " AS ai_trust_score, tp.ai_adjustment, tp.fraud_risk,
                (SELECT COUNT(*) FROM messages m2 WHERE m2.sender_id = u.user_id AND m2.receiver_id = ? AND m2.is_read = 0) AS unread_count,
                (SELECT m3.message_text FROM messages m3 
                  WHERE (m3.sender_id = u.user_id AND m3.receiver_id = ?) 
@@ -124,7 +124,7 @@ switch ($action) {
             $stmt = $pdo->prepare(
                 'SELECT u.user_id, u.full_name, u.role, u.is_verified, u.verification_status,
                         tp.score AS trust_baseline, tp.evidence_units AS trust_evidence,
-                        tp.ai_trust_score, tp.ai_adjustment, tp.fraud_risk
+                        ' . TRUST_ADJUSTED_SQL . ' AS ai_trust_score, tp.ai_adjustment, tp.fraud_risk
                    FROM users u
                    LEFT JOIN trust_profiles tp
                           ON tp.user_id = u.user_id AND tp.profile_role = u.role
@@ -161,6 +161,25 @@ switch ($action) {
 
 
     // ── Get message history with a specific contact ──────────
+    case 'mark_visible':
+        if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
+            http_response_code(405);
+            exit(json_encode(['success'=>false]));
+        }
+        csrf_validate();
+        $contact = (int)($_POST['contact_id'] ?? 0);
+        $ids = array_unique(array_filter(array_map('intval',explode(',',(string)($_POST['ids'] ?? '')))));
+        if (!$contact || !$ids || count($ids)>300) {
+            http_response_code(422);
+            exit(json_encode(['success'=>false]));
+        }
+        $marks = implode(',',array_fill(0,count($ids),'?'));
+        $q = $pdo->prepare("UPDATE messages SET is_read=1 WHERE sender_id=? AND receiver_id=? AND is_read=0
+                             AND message_id IN ($marks)");
+        $q->execute([$contact,$my_id,...array_values($ids)]);
+        echo json_encode(['success'=>true,'count'=>$q->rowCount()]);
+        break;
+
     case 'get_messages':
         $contact_id = (int) ($_GET['contact_id'] ?? 0);
         if (!$contact_id) {
@@ -169,10 +188,7 @@ switch ($action) {
         }
 
         try {
-            // Mark incoming messages from this contact as read
-            $upd = $pdo->prepare('UPDATE messages SET is_read = 1 WHERE sender_id = ? AND receiver_id = ? AND is_read = 0');
-            $upd->execute([$contact_id, $my_id]);
-
+            $before = max(0,(int)($_GET['before'] ?? 0));
             // Return the latest conversation window rather than an unbounded
             // history, which keeps long-running chats responsive.
             $sql = "
@@ -180,19 +196,21 @@ switch ($action) {
                   FROM (
                         SELECT *
                           FROM messages
-                         WHERE (sender_id = ? AND receiver_id = ?)
-                            OR (sender_id = ? AND receiver_id = ?)
-                         ORDER BY created_at DESC, message_id DESC
-                         LIMIT 300
+                         WHERE ((sender_id = ? AND receiver_id = ?)
+                            OR (sender_id = ? AND receiver_id = ?)) AND (?=0 OR message_id<?)
+                         ORDER BY message_id DESC
+                         LIMIT 301
                        ) m
              LEFT JOIN products p ON m.product_id = p.product_id
-                 ORDER BY m.created_at ASC, m.message_id ASC
+                 ORDER BY m.message_id ASC
             ";
             $stmt = $pdo->prepare($sql);
-            $stmt->execute([$my_id, $contact_id, $contact_id, $my_id]);
+            $stmt->execute([$my_id, $contact_id, $contact_id, $my_id, $before, $before]);
             $messages = $stmt->fetchAll();
+            $more = count($messages)>300;
+            if ($more) array_shift($messages);
 
-            echo json_encode(['success' => true, 'messages' => $messages]);
+            echo json_encode(['success' => true, 'messages' => $messages,'more'=>$more]);
         } catch (PDOException $e) {
             error_log('[chat_api] get_messages error: ' . $e->getMessage());
             http_response_code(500);

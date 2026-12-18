@@ -5,13 +5,13 @@
  * Creates payment record and redirects to appropriate gateway
  */
 
-session_start();
 require_once __DIR__ . '/../config/db.php';
 require_once __DIR__ . '/../config/payment.php';
 require_once __DIR__ . '/../includes/auth_check.php';
 require_once __DIR__ . '/../includes/csrf.php';
 require_once __DIR__ . '/../includes/payment_expiry.php';
 
+refresh_session_user($pdo);
 require_role(['pembeli', 'penjual']);
 
 // Verify transaction ID
@@ -31,7 +31,7 @@ $user_id = (int) ($_SESSION['user']['user_id'] ?? 0);
 // than PHP's clock, so the check here and the one in the resume branch below
 // cannot disagree with MySQL's timezone settings.
 $stmt = $pdo->prepare("
-    SELECT t.*, p.name AS product_name, p.price, u.full_name AS username, u.email,
+    SELECT t.*, t.item_name AS product_name, t.item_price AS price, u.full_name AS username, u.email,
            TIMESTAMPDIFF(MINUTE, t.created_at, NOW()) AS age_min
     FROM transactions t
     JOIN products p ON p.product_id = t.product_id
@@ -158,6 +158,18 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     $pdo->beginTransaction();
     
     try {
+        // Serialize retries with callbacks and cancellation.
+        $lock = $pdo->prepare("SELECT payment_status,payment_reference FROM transactions
+            WHERE transaction_id=? AND buyer_id=? AND status='Menunggu'
+              AND payment_status IN ('unpaid','pending','failed') FOR UPDATE");
+        $lock->execute([$transaction_id,$user_id]);
+        $current = $lock->fetch();
+        if (!$current || $current['payment_reference'] !== $transaction['payment_reference']
+            || $current['payment_status'] !== $transaction['payment_status']) {
+            $pdo->rollBack();
+            header('Location: ?txn='.$transaction_id);
+            exit;
+        }
         // Generate payment reference
         $payment_ref = generate_payment_reference('TM');
         $amount = calculate_payment_amount($transaction['total_amount']);
@@ -179,7 +191,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $fail = $pdo->prepare(
                 "UPDATE payments
                     SET status = 'failed',
-                        gateway_response = ?
+                        gateway_response = COALESCE(gateway_response, ?)
                   WHERE payment_id IN (" . implode(',', array_fill(0, count($stale_ids), '?')) . ")"
             );
             $fail->execute(array_merge(

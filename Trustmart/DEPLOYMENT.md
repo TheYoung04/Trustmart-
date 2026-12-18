@@ -14,7 +14,7 @@ Work through the sections in order and tick each line before going live.
 | Requirement | Value | Verified from |
 |---|---|---|
 | PHP | **8.2+** (app uses readonly-free modern syntax, `str_contains`, typed returns) | codebase-wide |
-| Extensions | `pdo_mysql`, `mbstring`, `fileinfo`, **`curl`** (ToyyibPay API calls in `payment/toyyibpay_helper.php`), `openssl` (curl HTTPS with `SSL_VERIFYPEER=true`) | `config/db.php`, image MIME validation on upload, `toyyibpay_helper.php::makeRequest()` |
+| Extensions | `pdo_mysql`, `mbstring`, `fileinfo`, `gd` (JPEG, PNG and WebP), `exif`, **`curl`** (ToyyibPay API calls in `payment/toyyibpay_helper.php`), `openssl` (curl HTTPS with `SSL_VERIFYPEER=true`) | `config/db.php`, image MIME validation on upload, `toyyibpay_helper.php::makeRequest()` |
 | Database | MySQL / MariaDB, charset `utf8mb4` | `config/db.php` |
 | Web server | Apache/LiteSpeed with `.htaccess` support (or Nginx + equivalent rules) | root-relative includes |
 | Mail transport | `sendmail` or SMTP (PHP `mail()` must actually deliver) | `includes/mail_helper.php` |
@@ -24,7 +24,7 @@ Work through the sections in order and tick each line before going live.
 Extension check on the deployed box:
 
 ```bash
-php -m | grep -Ei 'pdo_mysql|mbstring|fileinfo|curl'   # all four must appear
+php -m | grep -Ei 'pdo_mysql|mbstring|fileinfo|gd|exif|curl'
 php -r 'echo PHP_VERSION, PHP_EOL;'                    # >= 8.2
 php -r 'var_dump(extension_loaded("curl"), function_exists("curl_init"));'
 ```
@@ -143,12 +143,24 @@ Fill in every blank `CHANGE_ME` / `PASTE_...` / empty secret:
    mysql -u APP_DB_USER -p trustmart < trustmart.sql
    ```
 3. Apply the **ordered** migration chain — `schema_update.sql` then
-   `schema_update_v2.sql` … `v11.sql` (later versions add columns the app now
+   `schema_update_v2.sql` … `v18.sql` (later versions add columns the app now
    reads, e.g. refund/payment-sync state in v10–v11). Skipping them causes
    "Unknown column" fatals at checkout and on the receipt page.
    ```bash
    php config/migrate.php            # preferred: CLI runner
    ```
+   For an existing v16 installation, first apply `config/schema_update_v17.sql`
+   before updating the dashboards. It adds `dispute_photos` for one optional
+   private image per dispute. Set `upload_max_filesize` to at least 5M and
+   `post_max_size` to at least 6M. Include this table in private database backups.
+
+   Apply `config/schema_update_v18.sql` after v17 before deploying the returns
+   dashboards. It adds private handover evidence and seller issue fields, then
+   creates missing pending returns for approved manual settlements. It does
+   not confirm handover or transfer money. Deploy `dashboard/item_returns.php`,
+   `includes/return_panel.php`, `includes/notifications.php` and the buyer,
+   seller, admin and admin_returns dashboards together.
+
    **Do not** use phpMyAdmin for the migrations that contain `DELIMITER`
    blocks (triggers/procedures) — the delimiter directives are not understood
    there and leave triggers missing. Use the MySQL CLI or `config/migrate.php`,
@@ -615,7 +627,7 @@ Start a bill, close the tab without paying, then click **Bayar Sekarang** again:
 ## 10. Pre-launch verification (must pass before advertising the URL)
 
 - [ ] **§9 live payment smoke test completed and signed off** (the money path)
-- [ ] `php -m` shows `pdo_mysql`, `mbstring`, `fileinfo`, `curl`; PHP ≥ 8.2
+- [ ] `php -m` shows `pdo_mysql`, `mbstring`, `fileinfo`, `gd`, `exif`, `curl`; PHP ≥ 8.2
 - [ ] `TRUSTMART_DEV_MODE=false` effective — register a fresh account from a
       **non-loopback** IP and confirm the JSON response contains **no**
       `activation_link`; the mail must arrive instead

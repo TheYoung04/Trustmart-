@@ -8,6 +8,13 @@
 declare(strict_types=1);
 
 const TRUST_FORMULA_VERSION = 'TM-TRUST-3.0';
+// Order triggers update the baseline independently of the risk worker.
+// Apply its latest deduction to today's baseline, even for older cached rows.
+// SQL callers alias trust_profiles as tp. NULL means no risk assessment yet.
+const TRUST_ADJUSTED_SQL = 'CASE WHEN tp.ai_trust_score IS NOT NULL THEN
+    GREATEST(0, LEAST(100, tp.score + COALESCE(tp.ai_adjustment, 0))) END';
+const TRUST_CURRENT_SQL = 'COALESCE(' . TRUST_ADJUSTED_SQL . ', tp.score, 0)';
+
 const TRUST_PROFILE_ROLES = ['pembeli', 'penjual'];
 
 /**
@@ -139,7 +146,7 @@ function trust_score_color(array $profile): string
  *
  * Reads the role-specific Bayesian profile fields carried by a joined seller
  * row (trust_evidence = tp.evidence_units, trust_baseline = tp.score,
- * ai_trust_score = tp.ai_trust_score) so EVERY surface agrees: a seller with
+ * ai_trust_score = TRUST_ADJUSTED_SQL) so EVERY surface agrees: a seller with
  * no real evidence shows "Baharu", never a misleading legacy users.trust_score
  * 0/100. The returned label carries no "/100" suffix so each surface can add
  * its own wording; has_score tells it whether a suffix is appropriate.

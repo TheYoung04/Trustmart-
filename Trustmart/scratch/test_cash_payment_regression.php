@@ -137,45 +137,27 @@ echo "\n[3] seller confirm_cash_payment\n";
 check('seller logged in', $c === 200 && !empty(jdecode($b)['success']), "http=$c");
 [$c, $b] = http("$base/dashboard/seller.php"); $tok = token_from($b);
 
-// [3a] UI WIRING GUARD. The endpoint has existed since v13 but had no client
-// control, so a seller facing the 422 from update_order_status had literally
-// nowhere to record receiving cash and the order was stranded. Assert the real
-// page renders the affordance before driving the endpoint directly.
-check('dashboard renders "Sah Terima Tunai" for the unpaid_cash order',
-    str_contains($b, "openCashModal($craftedTxn") && str_contains($b, 'Sah Terima Tunai'),
-    "txn=$craftedTxn");
-check('dashboard disables "Sahkan" until cash receipt is recorded',
-    (bool) preg_match('/disabled[^>]*>\s*Sahkan/s', $b), 'no disabled Sahkan found');
-check('cash modal + submit handler present in page',
-    str_contains($b, 'id="modal-cash"') && str_contains($b, 'function submitCashConfirm'),
-    'modal or handler missing');
-[$c, $b] = http("$base/dashboard/seller.php?action=confirm_cash_payment",
-    ['transaction_id'=>$craftedTxn, 'amount_received'=>$prod['price'],
-     'payment_method_detail'=>'Hand-to-hand', 'seller_notes'=>'regression probe', '_csrf_token'=>$tok]);
-$j = jdecode($b);
-check('confirm_cash_payment returns 200 (UPDATE cash_payments worked)', $c === 200, "http=$c");
-check('confirm reported success', !empty($j['success']), substr($b, 0, 120));
-$st = $pdo->query("SELECT payment_status FROM transactions WHERE transaction_id=$craftedTxn")->fetchColumn();
-check("payment_status advanced to 'paid_cash'", $st === 'paid_cash', $st);
-$cp = $pdo->query("SELECT confirmed_by_seller, seller_notes FROM cash_payments WHERE transaction_id=$craftedTxn")->fetch(PDO::FETCH_ASSOC);
-check('cash_payments row updated, notes persisted', is_array($cp) && (int)$cp['confirmed_by_seller'] === 1 && ($cp['seller_notes'] ?? '') === 'regression probe', json_encode($cp));
-
-// [3b] After receipt is recorded the UI must flip: cash button gone, live
-// "Sahkan" in its place — i.e. the order is no longer stranded.
+check('one cash confirmation with a read-only total',
+    str_contains($b, "openCashModal($craftedTxn,") && str_contains($b, 'Ya, Bayaran Diterima')
+    && !str_contains($b, '<input class="form-input" id="cash-amount"'));
+$url = "$base/dashboard/seller.php?action=confirm_cash_payment";
+$post = ['transaction_id'=>$craftedTxn, '_csrf_token'=>$tok];
+[$c, $b] = http($url, $post);
+check('explicit combined confirmation required', $c === 422, "http=$c");
+$post['confirm_order'] = 1;
+[$c, $b] = http($url, $post);
+check('cash payment and order confirmed', $c === 200 && !empty(jdecode($b)['success']), substr($b, 0, 120));
+$st = $pdo->query("SELECT t.status,t.payment_status,t.paid_at,t.confirmed_at,t.completed_at,
+    cp.confirmed_by_seller,cp.amount_received=t.total_amount AS exact_amount
+    FROM transactions t JOIN cash_payments cp USING(transaction_id) WHERE transaction_id=$craftedTxn")->fetch();
+check('both statuses and timestamps saved together', $st['payment_status']==='paid_cash'
+    && $st['status']==='Disahkan' && $st['paid_at'] && $st['confirmed_at'] && !$st['completed_at']);
+check('cash receipt matches order total', $st['confirmed_by_seller'] && $st['exact_amount']);
 [$c, $b] = http("$base/dashboard/seller.php");
-check('after confirm: cash button removed for this order',
-    !str_contains($b, "openCashModal($craftedTxn"), "txn=$craftedTxn still offers cash modal");
-check('after confirm: live "Sahkan" button present',
-    str_contains($b, "updateOrder($craftedTxn,'Disahkan')"), 'no live Sahkan for txn');
-
-// ── 4. Guards must still reject bad input ────────────────────────────────────
-echo "\n[4] negative cases\n";
-[$c, $b] = http("$base/dashboard/seller.php?action=confirm_cash_payment",
-    ['transaction_id'=>$craftedTxn, 'amount_received'=>$prod['price'], '_csrf_token'=>$tok]);
+check('no second confirmation for this order', !str_contains($b, "openCashModal($craftedTxn,")
+    && !str_contains($b, "updateOrder($craftedTxn,'Disahkan')"));
+[$c, $b] = http($url, $post);
 check('double confirm rejected with 422', $c === 422, "http=$c");
-[$c, $b] = http("$base/dashboard/seller.php?action=confirm_cash_payment",
-    ['transaction_id'=>$craftedTxn, 'amount_received'=>1, '_csrf_token'=>$tok]);
-check('wrong amount rejected with 422', $c === 422, "http=$c");
 
 // ── 5. v12 refund-hold primitives (schema-level; admin UI has its own defect) ─
 echo "\n[5] v12 return-hold primitives\n";

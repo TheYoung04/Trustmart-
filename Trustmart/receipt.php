@@ -109,14 +109,14 @@ if (!$transaction_id) {
 // Fetch transaction details
 $stmt = $pdo->prepare("
     SELECT t.*, 
-           p.name AS product_name, p.category, p.description,
+           t.item_name AS product_name, t.item_category AS category, t.item_description AS description,
            buyer.full_name AS buyer_name, buyer.email AS buyer_email,
            COALESCE(NULLIF(buyer.matric_no, ''), buyer.staff_no) AS buyer_ident,
            seller.full_name AS seller_name, seller.email AS seller_email,
            COALESCE(NULLIF(seller.matric_no, ''), seller.staff_no) AS seller_ident,
            pay.payment_method AS online_method, pay.paid_at AS online_paid_at,
            pay.payment_reference AS online_reference
-    FROM transactions t
+    FROM order_totals t
     JOIN products p ON p.product_id = t.product_id
     JOIN users buyer ON buyer.user_id = t.buyer_id
     JOIN users seller ON seller.user_id = t.seller_id
@@ -184,7 +184,11 @@ $status_style = $txn_status === 'Selesai' ? 'completed' : ($is_pending ? 'pendin
 // (paid | paid_cash | pending | unpaid | unpaid_cash | failed | refunded).
 $pay_state       = (string) ($transaction['payment_status'] ?? '');
 $online_paid_row = !empty($transaction['online_paid_at']); // a completed payment was captured
-if ($is_online_payment) {
+if ($transaction['returned_amount'] > 0) {
+    $pay_style = 'confirmed';
+    $pay_text = $transaction['returned_amount'] < $transaction['total_amount']
+        ? 'Bayaran balik sebahagian selesai' : 'Bayaran balik penuh selesai';
+} elseif ($is_online_payment) {
     if ($pay_state === 'paid' || $online_paid_row) {
         $pay_style = 'paid';      $pay_text = '✓ Dibayar';
     } elseif ($pay_state === 'pending') {
@@ -509,6 +513,11 @@ if ($is_online_payment) {
                         <div class="info-label">Status Pembayaran</div>
                         <div class="info-value">
                             <span class="status-badge status-<?= $pay_style ?>"><?= $pay_text ?></span>
+                    <?php if ($transaction['returned_amount'] > 0 || $transaction['approved_amount'] > 0):
+                        $refund = $transaction['approved_amount'] ?? $transaction['returned_amount']; ?>
+                    <div>Bayaran balik <?= $transaction['approved_amount'] ? 'diluluskan' : 'selesai' ?> RM <?= number_format($refund,2) ?>
+                    · Baki selepas pulangan RM <?= number_format($transaction['total_amount']-$refund,2) ?></div>
+                    <?php endif ?>
                         </div>
                     </div>
                 </div>
@@ -553,7 +562,7 @@ if ($is_online_payment) {
                             <div class="item-desc">Kategori: <?= htmlspecialchars($transaction['category']) ?></div>
                         </div>
                         <span style="text-align: center;"><?= $transaction['quantity'] ?></span>
-                        <span style="text-align: right;">RM <?= number_format($transaction['total_amount'] / $transaction['quantity'], 2) ?></span>
+                        <span style="text-align: right;">RM <?= number_format($transaction['item_price'], 2) ?></span>
                         <span style="text-align: right; font-weight: 600;">RM <?= number_format($transaction['total_amount'], 2) ?></span>
                     </div>
                 </div>

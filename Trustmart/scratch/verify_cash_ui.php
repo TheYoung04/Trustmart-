@@ -108,18 +108,11 @@ foreach ($bySeller as $email => $orders) {
 
     foreach ($orders as $o) {
         $txn = (int) $o['txn'];
-        check("  #$txn renders \"Sah Terima Tunai\" ({$o['produk']})",
-            str_contains($page, "openCashModal($txn") && str_contains($page, 'Sah Terima Tunai'));
-        check("  #$txn amount pre-filled at RM" . number_format($o['total_amount'], 2, '.', ''),
-            // Whitespace-tolerant: the template emits a space after the comma, and
-            // a brittle literal here would fail on a harmless reformat.
-            (bool) preg_match('/openCashModal\(\s*' . $txn . '\s*,\s*\'' .
-                preg_quote(number_format($o['total_amount'], 2, '.', ''), '/') . '\'\s*\)/', $page));
-        check("  #$txn \"Sahkan\" is disabled (server would 422 it)",
-            // Deliberately no loose fallback: an unanchored `.*?disabled` would
-            // match a disabled control anywhere later in the page and pass falsely.
-            (bool) preg_match('/disabled\s+title="Sahkan penerimaan tunai[^"]*">\s*Sahkan/s', $page));
+        $amount = number_format($o['total_amount'], 2, '.', '');
+        check("  #$txn displays the order total", str_contains($page, "openCashModal($txn, '$amount', this)"));
+        check("  #$txn has no separate approval", !str_contains($page, "updateOrder($txn,'Disahkan')"));
     }
+    check('  read-only amount', str_contains($page, '<strong id="cash-amount"'));
 
     // The modal must exist exactly once — duplicate ids would make getElementById
     // bind to the wrong node and the submit would target the first order only.
@@ -128,7 +121,7 @@ foreach ($bySeller as $email => $orders) {
     foreach (['openCashModal', 'closeCashModal', 'submitCashConfirm'] as $fn) {
         check("  JS handler $fn is defined", str_contains($page, "function $fn("));
     }
-    foreach (['cash-amount', 'cash-method', 'cash-notes', 'cash-submit-btn', 'cash-sub'] as $id) {
+    foreach (['cash-amount', 'cash-product', 'cash-buyer', 'cash-submit-btn', 'cash-sub'] as $id) {
         check("  modal field #$id present (JS reads it)", str_contains($page, "id=\"$id\""));
     }
     echo "\n";

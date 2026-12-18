@@ -63,7 +63,10 @@ if (!function_exists('pending_actions')) {
                 "SELECT
                    SUM(CASE WHEN status = 'Menunggu' AND payment_type = 'online'
                              AND payment_status IN ('unpaid','pending','failed') THEN 1 ELSE 0 END) AS perlu_bayar,
-                   SUM(CASE WHEN status = 'Disahkan' THEN 1 ELSE 0 END) AS perlu_selesai
+                   SUM(CASE WHEN status = 'Disahkan' AND NOT EXISTS (
+                       SELECT 1 FROM return_shipments rs WHERE rs.transaction_id=transactions.transaction_id
+                   ) AND NOT EXISTS (SELECT 1 FROM disputes d WHERE d.transaction_id=transactions.transaction_id
+                        AND d.settlement_status='queued') THEN 1 ELSE 0 END) AS perlu_selesai
                  FROM transactions WHERE {$col} = ?"
             );
         }
@@ -77,6 +80,18 @@ if (!function_exists('pending_actions')) {
         $action = $is_seller
             ? ($detail['perlu_sahkan'] + $detail['perlu_tunai'])
             : ($detail['perlu_bayar'] + $detail['perlu_selesai']);
+
+        // Physical returns stay actionable even after PTU closes the dispute.
+        $stmt = $pdo->prepare("SELECT COUNT(*) FROM return_shipments rs
+            JOIN transactions t ON t.transaction_id=rs.transaction_id
+            JOIN disputes d ON d.dispute_id=rs.dispute_id
+            WHERE t.{$col}=? AND d.settlement_status='queued' AND (
+                (?=1 AND rs.status='in_transit' AND (rs.issue_at IS NULL OR rs.issue_resolved_at IS NOT NULL))
+                OR (?=0 AND (rs.status='pending' OR (rs.status='in_transit' AND rs.issue_at IS NOT NULL
+                    AND rs.issue_resolved_at IS NULL AND rs.replied_at IS NULL))))");
+        $stmt->execute([$user_id,(int)$is_seller,(int)$is_seller]);
+        $detail['perlu_pulangan'] = (int)$stmt->fetchColumn();
+        $action += $detail['perlu_pulangan'];
 
         // Open disputes are not the user's action — PTU resolves them — so they
         // get their own quieter count rather than inflating the red badge.

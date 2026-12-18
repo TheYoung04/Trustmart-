@@ -11,8 +11,8 @@
 //   ?action=get_users
 //   ?action=toggle_user_status
 //   ?action=get_analytics
-//   ?action=get_ai_risks        (AI Trust Layer review panel)
-//   ?action=ai_set_hold         (release / re-apply AI order hold)
+//   ?action=get_ai_risks        (Risk Layer review panel)
+//   ?action=ai_set_hold         (release / re-apply risk-based order hold)
 // ============================================================
 
 require_once __DIR__ . '/../includes/auth_check.php';
@@ -165,6 +165,21 @@ if (isset($_GET['action'])) {
             exit;
 
         // ── Dispute list (with pagination) ───────────────────
+        case 'dispute_photo':
+            // This router is behind refresh_session_user and require_role('pentadbir').
+            $stmt = $pdo->prepare('SELECT jpeg FROM dispute_photos WHERE dispute_id = ?');
+            $stmt->execute([(int)($_GET['id'] ?? 0)]);
+            $jpeg = $stmt->fetchColumn();
+            header('Cache-Control: private, no-store');
+            if ($jpeg === false) {
+                http_response_code(404);
+                exit;
+            }
+            header('Content-Type: image/jpeg');
+            header('Content-Disposition: inline; filename="bukti-aduan.jpg"');
+            echo $jpeg;
+            exit;
+
         case 'get_disputes':
             $filter   = trim($_GET['filter'] ?? 'open');
             $page     = max(1, (int)($_GET['page'] ?? 1));
@@ -189,6 +204,7 @@ if (isset($_GET['action'])) {
 
             $stmt = $pdo->prepare(
                 "SELECT d.dispute_id, d.title, d.description,
+                        EXISTS(SELECT 1 FROM dispute_photos dp WHERE dp.dispute_id=d.dispute_id) AS has_photo,
                         d.severity, d.status, d.resolution,
                         d.created_at, d.resolved_at,
                         t.transaction_id, t.total_amount,
@@ -198,7 +214,7 @@ if (isset($_GET['action'])) {
                         COALESCE(NULLIF(buyer.matric_no, ''), buyer.staff_no) AS buyer_ident,
                         seller.full_name AS seller_name,
                         COALESCE(NULLIF(seller.matric_no, ''), seller.staff_no) AS seller_ident,
-                        p.name           AS product_name,
+                        t.item_name      AS product_name,
                         admin.full_name  AS resolved_by_name
                    FROM disputes d
                    JOIN transactions t  ON d.transaction_id = t.transaction_id
@@ -252,6 +268,10 @@ if (isset($_GET['action'])) {
                 $resolution = null;
             }
 
+            if ($new_status === 'Selesai' && $resolution === 'Neutral' && ($_POST['neutral_agreed'] ?? '') !== '1') {
+                http_response_code(422);
+                exit(json_encode(['success'=>false,'message'=>'Sahkan persetujuan kedua-dua pihak dahulu.']));
+            }
             $settlement_note = null;
 
             try {
@@ -315,7 +335,7 @@ if (isset($_GET['action'])) {
                 if ($new_status === 'Selesai' && $resolution === 'Memihak Pembeli') {
                     $ord_stmt = $pdo->prepare(
                         'SELECT t.transaction_id, t.total_amount, t.status AS order_status,
-                                t.payment_type, t.payment_status, d.settlement_status
+                                t.payment_type, t.payment_status, t.payment_reference, d.settlement_status
                            FROM disputes d
                            JOIN transactions t ON t.transaction_id = d.transaction_id
                           WHERE d.dispute_id = ?
@@ -325,12 +345,15 @@ if (isset($_GET['action'])) {
                     $order = $ord_stmt->fetch(PDO::FETCH_ASSOC);
 
                     if ($order && $order['settlement_status'] === 'none') {
-                        // Refund amount: explicit value clamped to the order total,
-                        // otherwise the full order total.
                         $ap = $_POST['settle_refund_amount'] ?? '';
-                        $refund_amount = ($ap !== '' && is_numeric($ap))
-                            ? max(0.0, min((float)$order['total_amount'], round((float)$ap, 2)))
-                            : round((float)$order['total_amount'], 2);
+                        if (!is_string($ap) || !preg_match('/^[0-9]+(?:[.][0-9]{1,2})?$/D', $ap)
+                            || (float)$ap <= 0 || (float)$ap > (float)$order['total_amount']
+                            || !in_array($order['payment_status'], ['paid','paid_cash'], true)) {
+                            $pdo->rollBack();
+                            http_response_code(422);
+                            exit(json_encode(['success'=>false,'message'=>'Semak pembayaran dan jumlah pulangan. Minimum RM0.01, maksimum jumlah dibayar.']));
+                        }
+                        $refund_amount = (float)$ap;
 
                         // Return requirement: default YES for buyer-favourable cases.
                         $rr = (string)($_POST['settle_return_required'] ?? '1');
@@ -365,11 +388,17 @@ if (isset($_GET['action'])) {
                         $pay_stmt = $pdo->prepare(
                             "SELECT payment_id, refund_status FROM payments
                               WHERE transaction_id = ? AND status = 'completed'
-                              ORDER BY payment_id DESC LIMIT 1
+                              ORDER BY (payment_reference=?) DESC, payment_id DESC LIMIT 1
                               FOR UPDATE"
                         );
-                        $pay_stmt->execute([$order['transaction_id']]);
+                        $pay_stmt->execute([$order['transaction_id'],$order['payment_reference']]);
                         $pay = $pay_stmt->fetch(PDO::FETCH_ASSOC);
+
+                        if ($return_required && !$pay && in_array($order['payment_status'], ['paid_cash','paid'], true)) {
+                            // Manual settlements need the same two-party handover as gateway orders.
+                            $pdo->prepare("INSERT INTO return_shipments (dispute_id,transaction_id,status,notes)
+                                VALUES (?,?,'pending',?)")->execute([$dispute_id,$order['transaction_id'],$notes]);
+                        }
 
                         if ($pay && $pay['refund_status'] === 'none') {
                             // FIX H3: Hold refund if return is required
@@ -411,7 +440,9 @@ if (isset($_GET['action'])) {
                             // confirmed it", which cash cannot claim. The decision
                             // stays queued in disputes.settlement_status and is worked
                             // from the manual list on the Pulangan tab.
-                            $settlement_note = 'Tiada pembayaran gerbang selesai - pemulangan wang RM' . number_format($refund_amount, 2) . ' perlu diselesaikan secara manual oleh PTU (bukan bayaran dalam talian).';
+                            $settlement_note = $return_required
+                                ? 'Pemulangan barang diperlukan sebelum PTU menyerahkan bayaran balik manual.'
+                                : 'Tiada pembayaran gerbang selesai - pemulangan wang RM' . number_format($refund_amount, 2) . ' perlu diselesaikan secara manual oleh PTU (bukan bayaran dalam talian).';
                             error_log('[resolve_dispute] RECONCILE dispute=' . $dispute_id . ' txn=' . $order['transaction_id'] . ' payment=' . $order['payment_status'] . '/' . $order['payment_type'] . ' but no completed payment; manual settlement queued');
                         } else {
                             $settlement_note = 'Pesanan belum dibayar; keputusan penyelesaian dirakam tanpa pemulangan wang.';
@@ -448,7 +479,7 @@ if (isset($_GET['action'])) {
                     }
                 }
 
-                // L8: A "Memihak Penjual" ruling rejects the buyer's claim, so the
+                // A seller ruling or mutually agreed neutral outcome closes fulfilment. The
                 // transaction stands as fulfilled. Disputes can only be filed on
                 // 'Disahkan'/'Selesai' orders (see buyer submit_dispute); when the
                 // buyer used a dispute to avoid confirming a 'Disahkan' order and
@@ -456,7 +487,7 @@ if (isset($_GET['action'])) {
                 // stranded in 'Disahkan' forever. Complete it instead. The
                 // completed_by ENUM has no 'admin' value, so the completion is
                 // attributed to 'system' (admin acting through the platform).
-                if ($new_status === 'Selesai' && $resolution === 'Memihak Penjual') {
+                if ($new_status === 'Selesai' && in_array($resolution, ['Memihak Penjual','Neutral'], true)) {
                     $sp = $pdo->prepare(
                         'SELECT t.transaction_id, t.status
                            FROM disputes d
@@ -474,13 +505,13 @@ if (isset($_GET['action'])) {
                                     completed_by = 'system'
                               WHERE transaction_id = ?"
                         )->execute([$so['transaction_id']]);
-                        $settlement_note = 'Aduan memihak penjual: pesanan disempurnakan (Disahkan ke Selesai).';
+                        $settlement_note = $resolution . ' · Pesanan ditutup oleh PTU tanpa bayaran balik.';
                     }
                 }
 
                 $pdo->commit();
 
-                // Audit #3b: a ruling changes what the AI layer should be reporting
+                // Audit #3b: a ruling changes what the risk layer should be reporting
                 // right now, but only the cron worker used to recompute it — so the
                 // trust score kept showing the pre-ruling number. Refreshed after the
                 // commit so a scoring failure can never undo a saved ruling.
@@ -606,7 +637,7 @@ if (isset($_GET['action'])) {
             }
 
             if ($search !== '') {
-                $where .= ' AND (buyer.full_name LIKE ? OR seller.full_name LIKE ? OR p.name LIKE ?)';
+                $where .= ' AND (buyer.full_name LIKE ? OR seller.full_name LIKE ? OR t.item_name LIKE ?)';
                 $params[] = "%{$search}%";
                 $params[] = "%{$search}%";
                 $params[] = "%{$search}%";
@@ -633,12 +664,12 @@ if (isset($_GET['action'])) {
                 "SELECT t.transaction_id, t.status, t.total_amount,
                         t.payment_method, t.payment_type, t.payment_status,
                         t.created_at, t.confirmed_at, t.completed_at, t.cancelled_at,
-                        p.name AS product_name, p.category,
+                        t.item_name AS product_name, t.item_category AS category, t.approved_amount, t.returned_amount,
                         buyer.full_name AS buyer_name,
                         COALESCE(NULLIF(buyer.matric_no, ''), buyer.staff_no) AS buyer_ident,
                         seller.full_name AS seller_name,
                         COALESCE(NULLIF(seller.matric_no, ''), seller.staff_no) AS seller_ident
-                   FROM transactions t
+                   FROM order_totals t
                    JOIN products p ON t.product_id = p.product_id
                    JOIN users buyer ON t.buyer_id = buyer.user_id
                    JOIN users seller ON t.seller_id = seller.user_id
@@ -654,9 +685,9 @@ if (isset($_GET['action'])) {
                 "SELECT 
                     COUNT(*) as total_count,
                     SUM(t.total_amount) as total_amount,
-                    SUM(CASE WHEN t.status = 'Selesai' THEN t.total_amount ELSE 0 END) as completed_amount,
-                    SUM(CASE WHEN t.payment_type = 'online' AND t.payment_status = 'paid' THEN t.total_amount ELSE 0 END) as online_paid_amount
-                 FROM transactions t
+                    SUM(CASE WHEN t.status = 'Selesai' THEN t.net_amount ELSE 0 END) as completed_amount,
+                    SUM(CASE WHEN t.payment_type = 'online' AND t.payment_status = 'paid' THEN t.net_amount ELSE 0 END) as online_paid_amount
+                 FROM order_totals t
                  JOIN products p   ON t.product_id = p.product_id
                  JOIN users buyer  ON t.buyer_id   = buyer.user_id
                  JOIN users seller ON t.seller_id  = seller.user_id
@@ -679,6 +710,50 @@ if (isset($_GET['action'])) {
             exit;
 
         // ── Refund management (get failed/pending refunds) ────
+        case 'review_cash_claim':
+            $id = (int)($_POST['dispute_id'] ?? 0);
+            $decision = $_POST['decision'] ?? '';
+            $amount = $_POST['amount'] ?? '';
+            $note = trim((string)($_POST['note'] ?? ''));
+            if ($_SERVER['REQUEST_METHOD'] !== 'POST' || !$id || !$note || mb_strlen($note)>400
+                || !in_array($decision,['owed','returned','none'],true)
+                || ($decision !== 'none' && (!is_string($amount)
+                    || !preg_match('/^[0-9]+(?:[.][0-9]{1,2})?$/D',$amount) || (float)$amount<=0))) {
+                http_response_code(422);
+                exit(json_encode(['success'=>false,'message'=>'Semak keputusan, jumlah dan rujukan bukti (1–400 aksara).']));
+            }
+            try {
+                $pdo->beginTransaction();
+                $q = $pdo->prepare('SELECT transaction_id,total_amount FROM cash_claims_to_review WHERE dispute_id=? FOR UPDATE');
+                $q->execute([$id]);
+                $claim = $q->fetch();
+                if (!$claim || ($decision !== 'none' && (float)$amount > (float)$claim['total_amount'])) {
+                    throw new DomainException('Kes sudah disemak atau jumlah melebihi nilai pesanan.');
+                }
+                $state = ['owed'=>'queued','returned'=>'completed','none'=>'none'][$decision];
+                $label = ['owed'=>'Tunai perlu dipulangkan','returned'=>'Tunai telah dipulangkan','none'=>'Tiada bayaran balik diperlukan'][$decision];
+                $update = $pdo->prepare("UPDATE disputes SET settlement_status=?,settlement_refund_amount=?,
+                    settlement_notes=?,settled_by=?,settled_at=NOW(),settlement_fulfilment='Kekal Selesai'
+                    WHERE dispute_id=? AND settlement_status='none' AND settled_at IS NULL");
+                $update->execute([$state,$decision==='none' ? null : $amount,$label.' · '.$note,$user['user_id'],$id]);
+                if (!$update->rowCount()) throw new DomainException('Kes sudah disemak.');
+                if ($decision==='returned') {
+                    require_once __DIR__.'/../config/payment.php';
+                    if ((float)$amount === (float)$claim['total_amount']) {
+                        $pdo->prepare("UPDATE transactions SET payment_status='refunded' WHERE transaction_id=?")
+                            ->execute([$claim['transaction_id']]);
+                    }
+                    close_settled_order($pdo,$claim['transaction_id']);
+                }
+                $pdo->commit();
+                echo json_encode(['success'=>true,'message'=>$label]);
+            } catch (Throwable $e) {
+                if ($pdo->inTransaction()) $pdo->rollBack();
+                http_response_code($e instanceof DomainException ? 409 : 500);
+                echo json_encode(['success'=>false,'message'=>$e instanceof DomainException ? $e->getMessage() : 'Semakan gagal disimpan.']);
+            }
+            exit;
+
         case 'get_refunds':
             $status_filter = trim($_GET['status'] ?? '');
             $page = max(1, (int)($_GET['page'] ?? 1));
@@ -709,15 +784,16 @@ if (isset($_GET['action'])) {
             // Get refund records with transaction details
             $stmt = $pdo->prepare(
                 "SELECT p.payment_id, p.payment_reference, p.payment_method,
-                        p.amount, p.refund_amount, p.status as payment_status,
+                        p.amount, IF(t.payment_reference<>p.payment_reference,p.amount,COALESCE(p.refund_amount,d.settlement_refund_amount,p.amount)) AS refund_amount,
+                        (t.payment_reference<>p.payment_reference) AS extra_capture, p.status as payment_status,
                         p.refund_status, p.refund_method, p.refund_attempts,
                         p.refund_requested_at, p.refund_completed_at,
                         p.refund_reference, p.refund_error,
                         t.transaction_id, t.status as transaction_status,
-                        pr.name AS product_name,
+                        t.item_name AS product_name,
                         buyer.full_name AS buyer_name, buyer.email AS buyer_email,
                         seller.full_name AS seller_name
-                   FROM payments p
+                   FROM payments p LEFT JOIN disputes d ON d.transaction_id=p.transaction_id
                    JOIN transactions t ON p.transaction_id = t.transaction_id
                    JOIN products pr ON t.product_id = pr.product_id
                    JOIN users buyer ON t.buyer_id = buyer.user_id
@@ -739,8 +815,9 @@ if (isset($_GET['action'])) {
                 "SELECT d.dispute_id, d.transaction_id, d.settlement_status,
                         d.settlement_refund_amount, d.settlement_return_required,
                         d.settlement_notes, d.settled_at,
+                        EXISTS(SELECT 1 FROM return_shipments r WHERE r.dispute_id=d.dispute_id AND r.status='verified') AS return_verified,
                         t.total_amount, t.payment_type, t.payment_status, t.status AS order_status,
-                        pr.name AS product_name,
+                        t.item_name AS product_name,
                         buyer.full_name AS buyer_name, buyer.email AS buyer_email,
                         seller.full_name AS seller_name
                    FROM disputes d
@@ -751,7 +828,7 @@ if (isset($_GET['action'])) {
                   WHERE d.settlement_status IN ('queued','completed')
                     AND NOT EXISTS (SELECT 1 FROM payments p
                                      WHERE p.transaction_id = d.transaction_id
-                                       AND p.status = 'completed')
+                                       AND p.status IN ('completed','refunded'))
                   ORDER BY FIELD(d.settlement_status, 'queued', 'completed'), d.settled_at DESC
                   LIMIT 100"
             );
@@ -775,9 +852,9 @@ if (isset($_GET['action'])) {
                     SUM(CASE WHEN p.refund_status = 'failed' THEN 1 ELSE 0 END) as failed_count,
                     SUM(CASE WHEN p.refund_status = 'processing' THEN 1 ELSE 0 END) as processing_count,
                     SUM(CASE WHEN p.refund_status = 'completed' THEN 1 ELSE 0 END) as completed_count,
-                    SUM(CASE WHEN p.refund_status = 'completed' THEN p.amount ELSE 0 END) as completed_amount,
-                    SUM(CASE WHEN p.refund_status = 'failed' THEN p.amount ELSE 0 END) as failed_amount
-                 FROM payments p
+                    SUM(CASE WHEN p.refund_status = 'completed' THEN COALESCE(p.refund_amount,d.settlement_refund_amount,p.amount) ELSE 0 END) as completed_amount,
+                    SUM(CASE WHEN p.refund_status = 'failed' THEN COALESCE(p.refund_amount,d.settlement_refund_amount,p.amount) ELSE 0 END) as failed_amount
+                 FROM payments p LEFT JOIN disputes d ON d.transaction_id=p.transaction_id
                  WHERE p.refund_status NOT IN ('none','pending_return')"
             );
             $summary_stmt->execute();
@@ -787,6 +864,7 @@ if (isset($_GET['action'])) {
                 'success' => true,
                 'refunds' => $refunds,
                 'manual_settlements' => $manual_settlements,
+                'cash_review' => $pdo->query('SELECT * FROM cash_claims_to_review ORDER BY resolved_at')->fetchAll(),
                 'summary' => $summary,
                 'pagination' => [
                     'page' => $page,
@@ -870,7 +948,8 @@ if (isset($_GET['action'])) {
                 // #5: a manual sign-off must record the amount PTU actually
                 // decided, not an assumed full refund, and may only call the
                 // payment 'refunded' when the whole of it really went back.
-                $pr = $pdo->prepare("SELECT payment_id, amount, transaction_id FROM payments WHERE payment_id = ?");
+                $pr = $pdo->prepare("SELECT p.payment_id,p.amount,p.transaction_id,p.payment_reference,t.payment_reference AS current_ref
+                    FROM payments p JOIN transactions t ON t.transaction_id=p.transaction_id WHERE p.payment_id=? FOR UPDATE");
                 $pr->execute([$payment_id]);
                 $pay_rec = $pr->fetch(PDO::FETCH_ASSOC);
                 if (!$pay_rec) {
@@ -878,7 +957,13 @@ if (isset($_GET['action'])) {
                     http_response_code(404);
                     die(json_encode(['success' => false, 'message' => 'Pembayaran tidak ditemui']));
                 }
-                $rr = resolve_refund_amount($pdo, $pay_rec);
+                try {
+                    $rr = resolve_refund_amount($pdo, $pay_rec);
+                } catch (DomainException $e) {
+                    $pdo->rollBack();
+                    http_response_code(422);
+                    exit(json_encode(['success'=>false,'message'=>$e->getMessage()]));
+                }
 
                 $stmt = $pdo->prepare("
                     UPDATE payments
@@ -898,24 +983,21 @@ if (isset($_GET['action'])) {
                     die(json_encode(['success' => false, 'message' => 'Pembayaran tidak ditemui atau sudah selesai']));
                 }
 
-                // Update transaction
-                $stmt = $pdo->prepare("
-                    UPDATE transactions
-                    SET payment_status = CASE WHEN ? = 0 THEN 'refunded' ELSE payment_status END
-                    WHERE transaction_id = ?
-                ");
-                $stmt->execute([$rr['is_partial'] ? 1 : 0, $pay_rec['transaction_id']]);
+                if (!is_extra_capture($pay_rec)) {
+                    // Update transaction
+                    $stmt = $pdo->prepare("
+                        UPDATE transactions
+                        SET payment_status = CASE WHEN ? = 0 THEN 'refunded' ELSE payment_status END
+                        WHERE transaction_id = ?
+                    ");
+                    $stmt->execute([$rr['is_partial'] ? 1 : 0, $pay_rec['transaction_id']]);
 
-                // #5 lifecycle: a manual sign-off IS the money leaving, so the
-                // settlement decision it belongs to is now closed instead of
-                // sitting at 'queued' forever. Only a full return makes the
-                // buyer whole, so a partial one leaves the settlement queued.
-                if (!$rr['is_partial']) {
+                    // Completing the approved amount closes even a partial settlement.
                     $pdo->prepare(
-                        "UPDATE disputes
-                            SET settlement_status = 'completed'
+                        "UPDATE disputes SET settlement_status = 'completed'
                           WHERE transaction_id = ? AND settlement_status = 'queued'"
                     )->execute([$pay_rec['transaction_id']]);
+                    close_settled_order($pdo,$pay_rec['transaction_id']);
                 }
 
                 $pdo->commit();
@@ -944,6 +1026,7 @@ if (isset($_GET['action'])) {
         // the gateway path, via the twin stored procedure so the two rules cannot
         // drift apart.
         case 'complete_manual_settlement':
+            require_once __DIR__ . '/../config/payment.php';
             $dispute_id = (int)($_POST['dispute_id'] ?? 0);
             $notes = trim($_POST['notes'] ?? '');
 
@@ -962,6 +1045,7 @@ if (isset($_GET['action'])) {
                        FROM disputes d
                        JOIN transactions t ON t.transaction_id = d.transaction_id
                       WHERE d.dispute_id = ?
+                        AND NOT EXISTS (SELECT 1 FROM payments p WHERE p.transaction_id=t.transaction_id AND p.status IN ('completed','refunded'))
                         FOR UPDATE"
                 );
                 $ms->execute([$dispute_id]);
@@ -973,7 +1057,7 @@ if (isset($_GET['action'])) {
                     die(json_encode(['success' => false, 'message' => 'Pertikaian tidak ditemui']));
                 }
 
-                if ($settle['settlement_status'] !== 'queued') {
+                if ($settle['settlement_status'] !== 'queued' || !in_array($settle['payment_status'], ['paid','paid_cash'], true)) {
                     $pdo->rollBack();
                     http_response_code(422);
                     die(json_encode([
@@ -997,13 +1081,12 @@ if (isset($_GET['action'])) {
                     ]));
                 }
 
-                // What PTU decided, falling back to the order total when the
-                // ruling predates the settlement form (settlement_refund_amount
-                // NULL) — the buyer is owed something, and 'nothing' is not it.
-                $amount = $settle['settlement_refund_amount'] !== null
-                    ? (float)$settle['settlement_refund_amount']
-                    : (float)$settle['total_amount'];
-                $amount = round($amount, 2);
+                $amount = (float)$settle['settlement_refund_amount'];
+                if ($amount <= 0 || $amount > (float)$settle['total_amount']) {
+                    $pdo->rollBack();
+                    http_response_code(422);
+                    exit(json_encode(['success'=>false,'message'=>'Semak jumlah pulangan yang diluluskan.']));
+                }
 
                 $upd = $pdo->prepare(
                     "UPDATE disputes
@@ -1030,9 +1113,12 @@ if (isset($_GET['action'])) {
                 // The buyer has been made whole, so the order must stop claiming
                 // the money is still with the seller. Only non-gateway rows reach
                 // here, and 'refunded' is the same word the online rail uses.
-                $pdo->prepare("UPDATE transactions SET payment_status = 'refunded' WHERE transaction_id = ?")
-                    ->execute([$settle['transaction_id']]);
+                if ($amount >= (float)$settle['total_amount']) {
+                    $pdo->prepare("UPDATE transactions SET payment_status = 'refunded' WHERE transaction_id = ?")
+                        ->execute([$settle['transaction_id']]);
+                }
 
+                close_settled_order($pdo,$settle['transaction_id']);
                 $pdo->commit();
 
                 error_log('[manual_settlement] CLOSED dispute=' . $dispute_id . ' txn=' . $settle['transaction_id']
@@ -1108,40 +1194,40 @@ if (isset($_GET['action'])) {
         case 'get_analytics':
             // Transactions per day, last 30 days
             $txn_trend = $pdo->query(
-                "SELECT DATE(created_at) AS day,
+                "SELECT DATE(completed_at) AS day,
                         COUNT(*)         AS orders,
-                        SUM(total_amount) AS revenue
-                   FROM transactions
+                        SUM(net_amount) AS revenue
+                   FROM order_totals
                   WHERE status = 'Selesai'
-                    AND created_at >= CURDATE() - INTERVAL 29 DAY
-                  GROUP BY DATE(created_at)
+                    AND completed_at >= CURDATE() - INTERVAL 29 DAY
+                  GROUP BY DATE(completed_at)
                   ORDER BY day ASC"
             )->fetchAll();
 
             // Sales by category
             $by_cat = $pdo->query(
-                "SELECT p.category,
+                "SELECT t.item_category AS category,
                         COUNT(t.transaction_id) AS orders,
-                        SUM(t.total_amount)     AS revenue
-                   FROM transactions t
+                        SUM(t.net_amount)     AS revenue
+                   FROM order_totals t
                    JOIN products p ON t.product_id = p.product_id
                   WHERE t.status = 'Selesai'
-                  GROUP BY p.category
+                  GROUP BY t.item_category
                   ORDER BY revenue DESC"
             )->fetchAll();
 
             // Top sellers by trust score.
             // Ranks on the SAME number every buyer-facing surface shows —
-            // COALESCE(tp.ai_trust_score, tp.score) — not the legacy
+            // current baseline plus the latest risk adjustment — not the legacy
             // users.trust_score mirror. That mirror is kept in sync with the
-            // PRE-AI baseline by the recalculation procedures, so ranking on it
-            // hid the AI penalty: a seller the AI layer had just held for
+            // unadjusted baseline by the recalculation procedures, so ranking on it
+            // hid the risk penalty: a seller the risk layer had just held for
             // circular trading appeared first here while the product card on the
             // same screen showed the penalised score (audit #3a). Field is
             // aliased trust_score so the chart renderer is unchanged.
             $top_sellers = $pdo->query(
                 "SELECT u.full_name,
-                        COALESCE(tp.ai_trust_score, tp.score, 0) AS trust_score,
+                        " . TRUST_CURRENT_SQL . " AS trust_score,
                         u.is_verified,
                         COUNT(t.transaction_id) AS sales
                    FROM users u
@@ -1163,11 +1249,11 @@ if (isset($_GET['action'])) {
             ]);
             exit;
 
-        // ── AI Trust Layer: high-risk profiles for review ──────
+        // ── Risk Layer: high-risk profiles for review ──────
         case 'get_ai_risks':
             $stmt = $pdo->query(
                 "SELECT tp.user_id, tp.profile_role, tp.fraud_risk, tp.ai_adjustment,
-                        tp.ai_trust_score, tp.ai_flags, tp.ai_hold, tp.ai_calculated_at,
+                        " . TRUST_ADJUSTED_SQL . " AS ai_trust_score, tp.ai_flags, tp.ai_hold, tp.ai_calculated_at,
                         tp.ai_hold_released_at, u.full_name,
                         COALESCE(NULLIF(u.matric_no, ''), u.staff_no) AS ident_no,
                         u.is_active,
@@ -1190,7 +1276,7 @@ if (isset($_GET['action'])) {
             ]);
             exit;
 
-        // ── AI Trust Layer: release or re-apply the order hold ─
+        // ── Risk Layer: release or re-apply the order hold ─
         case 'ai_set_hold':
             $target_id = (int) ($_POST['user_id'] ?? 0);
             $role      = trim($_POST['profile_role'] ?? 'penjual');
@@ -1291,8 +1377,8 @@ function fetch_admin_stats(PDO $pdo): array
     $txns = $pdo->query(
         "SELECT status,
                 COUNT(*)          AS cnt,
-                SUM(total_amount) AS revenue
-           FROM transactions
+                SUM(net_amount) AS revenue
+           FROM order_totals
           GROUP BY status"
     )->fetchAll();
     $txn_counts = [];
@@ -1364,10 +1450,11 @@ $stmt = $pdo->query(
     // Omitting it here made the quick-view render "Pesanan #undefined" with a
     // 0.00 refund ceiling.
     "SELECT d.dispute_id, d.title, d.severity, d.status,
+            EXISTS(SELECT 1 FROM dispute_photos dp WHERE dp.dispute_id=d.dispute_id) AS has_photo,
             d.created_at, t.transaction_id, t.total_amount,
             buyer.full_name  AS buyer_name,
             seller.full_name AS seller_name,
-            p.name           AS product_name
+            t.item_name      AS product_name
        FROM disputes d
        JOIN transactions t ON d.transaction_id = t.transaction_id
        JOIN users buyer    ON t.buyer_id        = buyer.user_id
@@ -1585,6 +1672,121 @@ $urgent_disputes = $stmt->fetchAll();
       .sidebar{display:none}
       .stats-grid{grid-template-columns:1fr 1fr}
       .two-col,.three-col{grid-template-columns:1fr}
+    }
+    /* PTU returns and refund review */
+    #tab-pulangan,#tab-barang {container-type:inline-size;line-height:1.5}
+    .ptu-heading,.ptu-lead,.cash-row>summary,.case-body,.case-actions {display:flex;align-items:center;gap:14px}
+    .ptu-heading,.case-body {justify-content:space-between;flex-wrap:wrap}
+    .ptu-heading {margin-bottom:16px}
+    .ptu-heading .btn {min-height:35px;padding:6px 12px}
+    .ptu-panel {background:white;border:1px solid var(--cream3);border-radius:var(--r);box-shadow:var(--shadow-sm);overflow-wrap:anywhere}
+    .ptu-lead {padding:18px 20px}
+    .ptu-lead h3,.ptu-sub h3 {font-size:16px;font-weight:600}
+    .ptu-lead p,.cash-detail p,.ptu-guide,.case-body p,.ptu-message {color:var(--ink3);font-size:13px}
+    .ptu-lead p {margin-top:3px}
+    .ptu-icon {display:grid;place-items:center;flex:none;width:42px;height:42px;border-radius:12px;background:var(--gold-pale);color:#906313}
+    .ptu-count,.cash-id,.ptu-filters span {display:inline-block;border-radius:7px;font-size:12px;line-height:1.4;font-weight:600;padding:3px 8px;background:var(--cream2);color:var(--ink3)}
+    .ptu-count {vertical-align:middle;border-radius:20px;margin-left:6px;background:var(--gold-pale);color:#80590d;white-space:nowrap}
+    #cash-review {margin-bottom:26px}
+    .cash-columns,.cash-row>summary {display:grid;grid-template-columns:74px minmax(0,1fr) 25% 120px 16px;gap:14px}
+    .cash-columns {padding:9px 20px;background:#f7f8fa;font-size:10.5px;letter-spacing:.65px;text-transform:uppercase;color:var(--ink3);font-weight:600}
+    .cash-columns span:last-child {text-align:right}
+    .cash-id {justify-self:start}
+    .cash-row {border-top:1px solid var(--cream2)}
+    .cash-row>summary {cursor:pointer;list-style:none;padding:12px 20px;font-size:13px}
+    .cash-row>summary::-webkit-details-marker {display:none}
+    .cash-row>summary:hover,.cash-row[open]>summary {background:#fafbfc}
+    .cash-row>summary strong {flex:1;font-weight:600}
+    .cash-row>summary svg {color:var(--ink3);flex:none}
+    .cash-row[open]>summary svg {transform:rotate(180deg)}
+    .cash-party {color:var(--ink3)}
+    .cash-amount {font-variant-numeric:tabular-nums;white-space:nowrap;font-weight:600;margin-left:auto}
+    .cash-detail {padding:6px 20px 18px;background:#fafbfc}
+    .cash-detail form {display:grid;grid-template-columns:2fr 1fr;gap:14px;margin-top:14px;align-items:end}
+    .cash-detail label {min-width:0;font-size:12px;font-weight:600;color:var(--ink2)}
+    .cash-detail .form-input {display:block;margin-top:5px;min-height:42px;background:white;font-weight:400}
+    .cash-detail .form-input:disabled {background:var(--cream2)}
+    .cash-detail button {min-height:42px;justify-content:center}
+    .ptu-filters {width:fit-content;gap:4px;background:var(--cream2);border-radius:12px;padding:4px;margin-bottom:16px}
+    .ptu-sub .ptu-filters {margin:0}
+    .ptu-filters .filter-btn {border-color:transparent;background:transparent;min-height:32px;padding:5px 10px}
+    .ptu-filters .filter-btn.active {background:white;color:#80590d;border-color:#eadcb8;box-shadow:0 1px 4px #17223012;font-weight:600}
+    .ptu-filters span {padding:1px 5px;background:#dfe4eb;font-size:11px}
+    .ptu-filters .active span {background:var(--gold-pale);color:#80590d}
+    .ptu-caption {font-size:13px;color:var(--ink3);margin:0 0 9px}
+    .ptu-message {text-align:center;padding:18px}
+    #tab-pulangan .tbl {min-width:0}
+    #tab-pulangan .tbl :is(th,td) {padding:12px 10px;overflow-wrap:anywhere;white-space:normal!important}
+    #tab-pulangan .tbl td small {display:block;font-size:11px;font-weight:400;color:var(--ink3)}
+    #tab-pulangan .tbl .badge {white-space:normal}
+    #tab-pulangan .ptu-empty thead {display:none}
+    #tab-pulangan .ptu-empty td {padding:0}
+    .return-case {margin-bottom:16px}
+    .case-status {margin-left:auto;flex:none}
+    .case-status .badge {padding:5px 11px;font-size:12px}
+    .case-grid {margin:0 20px;display:grid;grid-template-columns:1.05fr 1.5fr 1fr .9fr 1.1fr;background:var(--cream);border-radius:10px;padding:15px 0;gap:14px 0}
+    .case-grid>div {min-width:0;padding:0 16px}
+    .case-grid>div+div {border-left:1px solid var(--cream3)}
+    .case-grid dt,.case-grid small,.case-due,.case-body time {font-size:12px;color:var(--ink3);font-weight:400}
+    .case-grid dd,.case-due strong {display:block;font-size:14px;color:var(--ink);font-weight:600;margin:4px 0 0}
+    .case-grid small {display:block;margin-top:3px}
+    .case-body {padding:20px;align-items:flex-start}
+    .case-body>div:first-child {flex:1;min-width:0}
+    .case-body h4 {font-size:13px;margin-bottom:10px}
+    .case-body ol {display:grid;gap:9px;list-style:none;max-width:455px;padding:0}
+    .case-body li {display:flex;align-items:center;gap:8px;font-size:13px;flex-wrap:wrap}
+    .case-body li::before {content:'✓';background:var(--green-bg);color:var(--green);width:19px;border-radius:50%;font-weight:600;text-align:center}
+    .case-body time {margin-left:auto;font-variant-numeric:tabular-nums}
+    .case-proof {margin-top:12px;line-height:1.8}
+    .case-proof a {color:var(--blue);text-decoration:underline}
+    .case-due {text-align:right}
+    .case-due.late,.case-due.late strong {color:var(--red)}
+    .case-actions {gap:8px;margin-top:14px;flex-wrap:wrap;justify-content:flex-end}
+    .case-actions .btn {font-size:12px;min-height:36px;justify-content:center}
+    .case-actions .btn-success {background:var(--green);color:white;border-color:var(--green)}
+    .case-actions .btn-danger {background:white;color:var(--red);border-color:#efcece}
+    .ptu-guide {padding:10px 2px}
+    .ptu-guide summary {cursor:pointer;font-weight:600}
+    @container (max-width:1080px) {
+      #tab-pulangan .tbl:not(.ptu-empty) thead {position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
+      #tab-pulangan .tbl:not(.ptu-empty),#tab-pulangan tbody {display:block}
+      #tab-pulangan tr {display:grid;grid-template-columns:repeat(4,minmax(0,1fr));padding:14px 18px;gap:14px;border-bottom:1px solid var(--cream3)}
+      #tab-pulangan tr:last-child {border:none}
+      #tab-pulangan .tbl tr td {padding:0;border:0;max-width:none!important;text-align:left!important}
+      #tab-pulangan td[colspan] {grid-column:1/-1}
+      #tab-pulangan td[data-label]::before {content:attr(data-label);display:block;margin-bottom:5px;color:var(--ink3);font-size:11px;font-weight:500}
+      #tab-pulangan .ptu-empty tr {padding:0}
+    }
+    @container (max-width:820px) {
+      .case-grid {grid-template-columns:1fr 1fr}
+      .case-grid>div:nth-child(odd) {border:none}
+      .case-grid>div:last-child {grid-column:1/-1;border-top:1px solid var(--cream3);padding-top:10px}
+      .case-next {width:100%;border-top:1px solid var(--cream2);padding-top:14px}
+      .case-due {text-align:left}
+      .case-actions {justify-content:flex-start}
+      .cash-party,.cash-columns span:nth-child(3) {display:none}
+      .cash-columns,.cash-row>summary {grid-template-columns:48px minmax(0,1fr) 102px 16px;gap:8px}
+      .cash-columns {padding:9px 20px;font-size:10px}
+      .cash-id {font-size:11px}
+      .ptu-filters {gap:2px}
+      .ptu-filters .filter-btn {padding:6px 8px}
+    }
+    @container (max-width:610px) {
+      .cash-columns {padding-inline:14px}
+      .ptu-lead,.cash-row>summary,.case-body {padding:14px;gap:10px}
+      .ptu-lead {align-items:flex-start;flex-wrap:wrap}
+      .ptu-lead>div:first-of-type {flex:1}
+      .ptu-lead h3 {font-size:15px}
+      .case-status {width:100%}
+      .cash-detail form {grid-template-columns:1fr}
+      .cash-detail {padding:5px 14px 14px}
+      .cash-row>summary {font-size:12px;column-gap:8px}
+      .case-grid {margin:0 14px}
+      .case-grid>div {padding:0 10px}
+      .case-grid dd {font-size:13px}
+      .case-body time {width:100%;margin-left:27px}
+      #tab-pulangan tr {grid-template-columns:repeat(2,minmax(0,1fr));padding:14px;gap:12px}
+      .ptu-heading {gap:10px}
     }
   </style>
   <meta name="theme-color" content="#171b26">
@@ -1894,6 +2096,9 @@ $urgent_disputes = $stmt->fetchAll();
                 RM <?= number_format($d['total_amount'],2) ?> 
                 <?= date('d M Y', strtotime($d['created_at'])) ?>
               </div>
+              <?php if ($d['has_photo']): ?>
+              <a href="?action=dispute_photo&amp;id=<?= (int)$d['dispute_id'] ?>" target="_blank" rel="noopener">Lihat gambar bukti</a>
+              <?php endif ?>
               <div class="dispute-footer">
                 <button class="btn btn-sm btn-primary"
                   onclick="openDisputeModal(<?= (int)$d['dispute_id'] ?>, <?= (int)$d['transaction_id'] ?>, <?= number_format($d['total_amount'], 2, '.', '') ?>)">
@@ -1906,7 +2111,7 @@ $urgent_disputes = $stmt->fetchAll();
           </div>
         </div>
 
-        <!-- 🛡 AI Trust Layer — fraud-risk review queue -->
+        <!-- 🛡 Risk Layer — fraud-risk review queue -->
         <div style="margin-top:26px">
           <div class="section-hd">
             <div class="section-title">🛡 Lapisan Risiko — Semakan Penipuan</div>
@@ -2159,18 +2364,30 @@ $urgent_disputes = $stmt->fetchAll();
            TAB: PULANGAN WANG (REFUNDS)
        -->
       <div id="tab-pulangan" style="display:none">
-        <div class="section-hd">
+        <div class="ptu-heading">
           <div style="font-family:'DM Serif Display',serif;font-size:20px">
             Pulangan Wang
           </div>
           <button class="btn btn-sm" onclick="loadRefunds()">
-            🔄 Muat Semula
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2 6M20 4v7h-7"/></svg>Muat semula
           </button>
         </div>
 
-        <!-- Filter buttons -->
-        <div class="filters" style="margin-bottom:20px">
-          <button class="filter-btn active" data-filter="all" onclick="filterRefunds('all')">
+        <section id="cash-review" class="ptu-panel" hidden>
+          <header class="ptu-lead">
+            <span class="ptu-icon" aria-hidden="true"><svg width="23" height="23" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><rect x="2" y="5" width="20" height="14" rx="3"/><circle cx="12" cy="12" r="3"/><path d="M5 12h1m12 0h1"/></svg></span>
+            <div>
+              <h3>Semakan aduan tunai lama <span class="ptu-count" id="cash-review-count"></span></h3>
+              <p>Keputusan memihak pembeli, tetapi tiada rekod penyelesaian. Semak bukti kedua-dua pihak untuk menentukan jumlah sebenar.</p>
+            </div>
+          </header>
+          <div class="cash-columns" aria-hidden="true"><span>Pesanan</span><span>Produk</span><span>Pembeli</span><span>Nilai pesanan</span></div>
+          <div id="cash-review-list"></div>
+        </section>
+        <div class="ptu-heading ptu-sub">
+          <h3>Rekod bayaran balik</h3>
+          <div class="filters ptu-filters">
+            <button class="filter-btn active" data-filter="all" onclick="filterRefunds('all')">
             Semua
           </button>
           <button class="filter-btn" data-filter="requested" onclick="filterRefunds('requested')">
@@ -2187,6 +2404,8 @@ $urgent_disputes = $stmt->fetchAll();
           </button>
         </div>
 
+        </div>
+        <h4 class="ptu-caption">Bayaran dalam talian</h4>
         <!-- Refunds table -->
         <div class="tbl-wrap">
           <table class="tbl">
@@ -2221,7 +2440,7 @@ $urgent_disputes = $stmt->fetchAll();
         <div id="manual-settlements-wrap" style="display:none;margin-top:26px">
           <div class="section-hd" style="margin-bottom:12px">
             <div style="font-family:'DM Serif Display',serif;font-size:16px">
-              Pulangan Manual (Tunai / Luar Gateway)
+              Bayaran balik manual
             </div>
             <span id="manual-settlements-count" class="badge badge-gold"></span>
           </div>
@@ -2252,50 +2471,32 @@ $urgent_disputes = $stmt->fetchAll();
            Backend stays in admin_returns.php (AJAX-only).
        -->
       <div id="tab-barang" style="display:none">
-        <div class="section-hd">
+        <div class="ptu-heading">
           <div style="font-family:'DM Serif Display',serif;font-size:20px">
             Pulangan Barang
           </div>
           <button class="btn btn-sm" onclick="loadReturns()">
-            🔄 Muat Semula
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2 6M20 4v7h-7"/></svg>Muat semula
           </button>
         </div>
 
-        <div class="filters" style="margin-bottom:20px">
-          <button class="filter-btn active" data-rstatus="all" onclick="filterReturns(this,'all')">Semua</button>
-          <button class="filter-btn" data-rstatus="pending" onclick="filterReturns(this,'pending')">Menunggu (<span data-cnt="pending">0</span>)</button>
-          <button class="filter-btn" data-rstatus="in_transit" onclick="filterReturns(this,'in_transit')">Dalam Penghantaran (<span data-cnt="in_transit">0</span>)</button>
-          <button class="filter-btn" data-rstatus="received" onclick="filterReturns(this,'received')">Diterima (<span data-cnt="received">0</span>)</button>
+        <div class="filters ptu-filters">
+          <button class="filter-btn active" data-rstatus="all" onclick="filterReturns(this,'all')">Aktif</button>
+          <button class="filter-btn" data-rstatus="pending" onclick="filterReturns(this,'pending')">Menunggu pembeli <span data-cnt="pending">0</span></button>
+          <button class="filter-btn" data-rstatus="in_transit" onclick="filterReturns(this,'in_transit')">Menunggu penjual <span data-cnt="in_transit">0</span></button>
+          <button class="filter-btn" data-rstatus="received" onclick="filterReturns(this,'received')">Diterima <span data-cnt="received">0</span></button>
+          <button class="filter-btn" data-rstatus="overdue" onclick="filterReturns(this,'overdue')">Lewat <span data-cnt="overdue">0</span></button>
+          <button class="filter-btn" data-rstatus="history" onclick="filterReturns(this,'history')">Sejarah</button>
         </div>
-
-        <div class="tbl-wrap">
-          <table class="tbl">
-            <thead>
-              <tr>
-                <th>ID</th><th>Aduan / Sebab</th><th>Produk</th>
-                <th>Nilai</th><th>Pembeli</th><th>Penjual</th>
-                <th>Pengesanan</th><th>Status Pulangan</th><th>Status Pulangan Wang</th>
-                <th style="text-align:right">Tindakan</th>
-              </tr>
-            </thead>
-            <tbody id="returns-table-body">
-              <tr>
-                <td colspan="10" style="text-align:center;padding:40px;color:var(--ink3)">
-                  <span class="spinner"></span> Memuatkan senarai pulangan barang...
-                </td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
-
-        <div class="card-box" style="margin-top:20px;font-size:12px;color:var(--ink3)">
-          <strong>Panduan:</strong>
+        <div id="returns-table-body" aria-live="polite"></div>
+        <details class="ptu-guide">
+          <summary>Panduan semakan pulangan</summary>
           <ul style="margin:8px 0 0 18px;line-height:1.7">
-            <li><b>Diterima</b> = admin menanda barang fizikal telah sampai. Seterusnya tekan <b>Sahkan &amp; Pulangkan</b> untuk lepaskan pulangan wang (rekod akan muncul di tab <b>Pulangan Wang</b>).</li>
-            <li><b>Kecualikan</b> = keluar dari proses pulangan barang dan terus pulangkan wang (contoh: barang rosak semasa penghantaran).</li>
-            <li>Rekod hanya disenaraikan apabila status <i>pending</i>, <i>in_transit</i> atau <i>received</i>. Rekod <i>verified</i>/<i>cancelled</i> ditapis keluar.</li>
+            <li>Pembeli mengesahkan penyerahan barang. Penjual mengesahkan penerimaan atau melaporkan isu kepada PTU.</li>
+            <li>Semak bukti dan isu sebelum mengesahkan. Untuk tunai, serahkan wang dan rekodkan bayaran di <b>Pulangan Wang</b>.</li>
+            <li><b>Kecualikan</b> hanya jika barang tidak perlu dipulangkan. Sebab wajib direkodkan.</li>
           </ul>
-        </div>
+        </details>
       </div><!-- end tab-barang -->
 
 
@@ -2368,9 +2569,9 @@ $urgent_disputes = $stmt->fetchAll();
     <div class="form-group">
       <label class="form-label">Keputusan Pentadbir *</label>
       <select class="form-input" id="dispute-resolution" onchange="toggleSettleSection()">
-        <option value="Memihak Pembeli">Memihak Pembeli (Aduan Betul - Penjual Dikenakan Penalti -10 Skor)</option>
-        <option value="Memihak Penjual">Memihak Penjual (Aduan Palsu/Ditolak - Pembeli Dikenakan Penalti -10 Skor)</option>
-        <option value="Neutral">Neutral (Selesai Secara Rundingan - Tiada Penalti Skor)</option>
+        <option value="Memihak Pembeli">Memihak Pembeli (diambil kira dalam skor penjual)</option>
+        <option value="Memihak Penjual">Memihak Penjual (diambil kira dalam skor pembeli)</option>
+        <option value="Neutral">Neutral (tutup pesanan mengikut persetujuan bersama, tanpa bayaran balik)</option>
       </select>
     </div>
     <div class="form-group">
@@ -2387,7 +2588,7 @@ $urgent_disputes = $stmt->fetchAll();
       <div style="font-weight:600;margin-bottom:10px">Penyelesaian Kewangan (Memihak Pembeli)</div>
       <div class="form-group">
         <label class="form-label">Jumlah Pulangan (RM) *</label>
-        <input type="number" step="0.01" min="0" class="form-input" id="settle-amount">
+        <input type="number" step="0.01" min="0.01" required class="form-input" id="settle-amount">
         <small style="color:var(--ink3)">Nilai maksimum: <span id="settle-max">0.00</span> (jumlah pesanan)</small>
       </div>
       <div class="form-group">
@@ -2514,11 +2715,13 @@ function showTab(name) {
     loadTransactions('');
     _loaded.transaksi = true;
   }
-  if (name === 'pulangan' && !_loaded.pulangan) {
+  if (name === 'pulangan') {
     loadRefunds();
     _loaded.pulangan = true;
   }
-  if (name === 'barang' && !_loaded.barang) {
+  if (name === 'barang') {
+    _returnFilter = 'all';
+    document.querySelectorAll('#tab-barang [data-rstatus]').forEach(el => el.classList.toggle('active', el.dataset.rstatus === 'all'));
     loadReturns();
     _loaded.barang = true;
   }
@@ -2770,6 +2973,12 @@ async function loadDisputes(filter = _currentDisputeFilter, btn = null, page = _
                   border-radius:var(--r-sm)">
         ${esc(d.description)}
       </div>
+      ${Number(d.has_photo) ? `<a href="?action=dispute_photo&amp;id=${Number(d.dispute_id)}" target="_blank" rel="noopener"
+          style="display:inline-flex;align-items:center;gap:10px;margin-bottom:12px;font-size:13px">
+          <img src="?action=dispute_photo&amp;id=${Number(d.dispute_id)}" loading="lazy" alt="Gambar bukti aduan"
+               style="width:88px;height:70px;object-fit:cover;border-radius:8px">
+          Lihat gambar penuh
+        </a>` : ''}
       <div class="dispute-footer">
         ${!closed
           ? `<button class="btn btn-sm btn-primary"
@@ -2809,10 +3018,6 @@ let _disputeTotal = 0;
 
 function openDisputeModal(dispute_id, transaction_id, total) {
   document.getElementById('dispute-modal-id').value = dispute_id;
-  // A missing/invalid `total` must never become a 0.00 ceiling: resolve_dispute
-  // clamps the refund to min(order_total, submitted), so a silent zero would
-  // record a RM0.00 refund against a real order. Unknown value => leave the
-  // field blank, which the server treats as "refund the full order amount".
   const parsed = parseFloat(total);
   _disputeTotal = (isFinite(parsed) && parsed > 0) ? parsed : 0;
   const orderTxt = transaction_id ? `  Pesanan #${transaction_id}` : '';
@@ -2829,7 +3034,7 @@ function openDisputeModal(dispute_id, transaction_id, total) {
   } else {
     amt.removeAttribute('max');
     amt.value = '';
-    amt.placeholder = 'kosong = jumlah penuh pesanan';
+    amt.placeholder = 'Masukkan jumlah bayaran balik';
     maxEl.textContent = 'jumlah penuh pesanan';
   }
   document.getElementById('settle-return').value = '1';
@@ -2869,16 +3074,19 @@ async function submitDisputeResolution() {
     resolution: res,
     status:     sts,
   };
+  if (res === 'Neutral' && sts === 'Selesai') {
+    if (!confirm('Kedua-dua pihak bersetuju menutup pesanan tanpa bayaran balik? Jika belum, pilih Dalam Semakan.')) {
+      btn.disabled=false;
+      btn.textContent='Sahkan Keputusan';
+      return;
+    }
+    payload.neutral_agreed = 1;
+  }
   // Attach the explicit settlement decision for a buyer-favourable closure.
   if (res === 'Memihak Pembeli' && sts === 'Selesai') {
     const amtEl = document.getElementById('settle-amount');
-    // These inputs are not inside a <form>, so the browser's native max= bubble
-    // never blocks this click: an over-max value would sail through and be
-    // silently clamped by the server, leaving the admin certain their number was
-    // recorded. Reject it here and say why. Skipped when the ceiling is unknown
-    // (_disputeTotal = 0) because the field is then deliberately blank.
-    if (_disputeTotal > 0 && amtEl.value !== '' && parseFloat(amtEl.value) > _disputeTotal + 0.005) {
-      showToast(`Jumlah pulangan tidak boleh melebihi nilai pesanan (RM ${_disputeTotal.toFixed(2)})`, 'error');
+    if (!amtEl.checkValidity() || !/^[0-9]+(?:[.][0-9]{1,2})?$/.test(amtEl.value)) {
+      showToast('Masukkan jumlah pulangan minimum RM0.01 sehingga jumlah dibayar.', 'error');
       btn.disabled = false;
       btn.textContent = 'Sahkan Keputusan';
       return;
@@ -3238,7 +3446,8 @@ async function loadTransactions(dummy = '', page = _currentTxnPage) {
             <div style="font-weight:500;font-size:13px">${escapeHtml(t.product_name)}</div>
             <div style="font-size:11px;color:var(--ink3)">${escapeHtml(t.category)}</div>
           </td>
-          <td style="text-align:right;font-weight:600;white-space:nowrap;font-variant-numeric:tabular-nums">RM&nbsp;${parseFloat(t.total_amount).toFixed(2)}</td>
+          <td style="text-align:right;font-weight:600;white-space:nowrap;font-variant-numeric:tabular-nums">RM&nbsp;${parseFloat(t.total_amount).toFixed(2)}
+          ${Number(t.approved_amount ?? t.returned_amount)>0 ? `<br><small>Pulangan ${t.approved_amount?'diluluskan':'selesai'} RM ${Number(t.approved_amount ?? t.returned_amount).toFixed(2)} · Baki RM ${(t.total_amount-(t.approved_amount ?? t.returned_amount)).toFixed(2)}</small>` : ''}</td>
           <td style="white-space:nowrap;text-align:center">${paymentBadge}</td>
           <td style="white-space:nowrap">
             <span class="badge ${statusBadge}">
@@ -3304,7 +3513,11 @@ async function loadRefunds(page = _currentRefundPage) {
   }
   renderRefunds(data.refunds || [], tbody);
   renderManualSettlements(data.manual_settlements || []);
+  renderCashReview(data.cash_review || []);
 
+  for (const cell of document.querySelectorAll('#tab-pulangan tbody td:not([colspan])')) {
+    cell.dataset.label = cell.closest('table').tHead.rows[0].cells[cell.cellIndex].textContent;
+  }
   if (data.pagination) {
     renderPagination(
       'admin-refunds-pagination',
@@ -3317,16 +3530,68 @@ async function loadRefunds(page = _currentRefundPage) {
   }
 }
 
+// SQL timestamps are already in Malaysian time.
+function ptuDate(value) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})/.exec(value || '');
+  if (!m) return '—';
+  const month = ['Jan','Feb','Mac','Apr','Mei','Jun','Jul','Ogo','Sep','Okt','Nov','Dis'][Number(m[2])-1];
+  return `${Number(m[3])} ${month} ${m[1]} · ${m[4]}:${m[5]}`;
+}
+
+function renderCashReview(rows) {
+  document.getElementById('cash-review').hidden = !rows.length;
+  document.getElementById('cash-review-count').textContent = rows.length + ' kes';
+  const list = document.getElementById('cash-review-list');
+  // Filtering the separate payment list should not erase an unfinished review.
+  const key = JSON.stringify(rows);
+  if (list.reviewKey === key) return;
+  list.reviewKey = key;
+  list.innerHTML = rows.map(r => `
+    <details class="cash-row">
+      <summary>
+        <span class="cash-id">#${Number(r.transaction_id)}</span>
+        <strong>${esc(r.item_name)}</strong>
+        <span class="cash-party">${esc(r.buyer_name)}</span>
+        <span class="cash-amount">RM ${Number(r.total_amount).toFixed(2)}</span>
+        <svg width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="m5 8 5 5 5-5"/></svg>
+      </summary>
+      <div class="cash-detail">
+      <p>Aduan #${Number(r.dispute_id)} · Pembeli ${esc(r.buyer_name)} · Penjual ${esc(r.seller_name)} · ${ptuDate(r.resolved_at)} MYT</p>
+      <form onsubmit="reviewCash(event)">
+        <input type="hidden" name="dispute_id" value="${Number(r.dispute_id)}">
+        <label>Hasil semakan<select class="form-input" name="decision" required onchange="this.form.elements.amount.disabled=this.value==='none'">
+          <option value="">Pilih hasil semakan</option>
+          <option value="owed">Masukkan ke senarai bayaran balik manual</option>
+          <option value="returned">Sahkan wang telah dipulangkan berdasarkan bukti</option>
+          <option value="none">Tiada bayaran balik diperlukan</option>
+        </select></label>
+        <label>Jumlah sebenar (RM)<input class="form-input" name="amount" type="number" required min="0.01" max="${Number(r.total_amount)}" step="0.01" placeholder="0.00"></label>
+        <label>Catatan dan rujukan bukti<input class="form-input" name="note" required maxlength="400" placeholder="Masukkan rujukan bukti"></label>
+        <button class="btn btn-primary">Rekod Semakan</button>
+      </form>
+      </div>
+    </details>`).join('');
+}
+
+async function reviewCash(event) {
+  event.preventDefault();
+  const form = event.target;
+  const choice = form.elements.decision.selectedOptions[0].text;
+  const amount = form.elements.amount.disabled ? '' : ' · RM ' + Number(form.elements.amount.value).toFixed(2);
+  if (!confirm(choice + amount + '? Tindakan ini merekodkan keputusan PTU dan tidak memindahkan wang.')) return;
+  const data = await api('review_cash_claim', {}, Object.fromEntries(new FormData(form)));
+  showToast(data.message,data.success?'success':'error');
+  if (data.success) loadRefunds();
+}
+
 function goToRefundsPage(page) {
   loadRefunds(page);
 }
 
 function renderRefunds(refunds, tbody) {
+  tbody.closest('table').classList.toggle('ptu-empty', !refunds.length);
   if (!refunds.length) {
-    tbody.innerHTML = `<tr><td colspan="8"><div class="empty-state">
-      <div style="font-size:28px;opacity:.3;margin-bottom:8px">💵</div>
-      <div style="font-weight:500">Tiada rekod pulangan dalam kategori ini</div>
-    </div></td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="8"><div class="ptu-message">Tiada bayaran balik dalam talian untuk penapis ini.</div></td></tr>`;
     return;
   }
 
@@ -3349,7 +3614,7 @@ function renderRefunds(refunds, tbody) {
     let actions = '<span style="font-size:11px;color:var(--ink4)">—</span>';
     if (rs !== 'completed') {
       const parts = [];
-      parts.push(`<button class="btn btn-sm" onclick="retryRefund(${pid})">↻ Cuba Semula</button>`);
+      if (rs !== 'processing') parts.push(`<button class="btn btn-sm" onclick="retryRefund(${pid})">↻ Cuba Semula</button>`);
       if (['failed', 'requested', 'processing'].includes(rs)) {
         parts.push(`<button class="btn btn-sm btn-success" onclick="markRefundCompleted(${pid})">Tanda Selesai</button>`);
       }
@@ -3362,13 +3627,13 @@ function renderRefunds(refunds, tbody) {
       <td>#${r.payment_id}</td>
       <td>
         <div style="font-weight:500;font-size:13px">#${r.transaction_id}</div>
-        <div style="font-size:11px;color:var(--ink3)">${esc(r.product_name || '—')}</div>
+        <div style="font-size:11px;color:var(--ink3)">${Number(r.extra_capture)?'<strong>Bayaran tambahan · </strong>':''}${esc(r.product_name || '—')}</div>
       </td>
       <td>
         <div style="font-weight:500;font-size:13px">${esc(r.buyer_name)}</div>
         <div style="font-size:11px;color:var(--ink3)">${esc(r.buyer_email || '')}</div>
       </td>
-      <td style="text-align:right;font-weight:600;white-space:nowrap;font-variant-numeric:tabular-nums">RM&nbsp;${parseFloat(r.amount).toFixed(2)}</td>
+      <td style="text-align:right;font-weight:600;white-space:nowrap;font-variant-numeric:tabular-nums">RM&nbsp;${Number(r.refund_amount).toFixed(2)}<br><small>Asal RM ${Number(r.amount).toFixed(2)} · Baki RM ${(r.amount-r.refund_amount).toFixed(2)}</small></td>
       <td style="white-space:nowrap"><span class="badge ${bClass}">${bLabel}</span></td>
       <td style="font-size:12px;white-space:nowrap">${r.refund_requested_at ? formatDate(r.refund_requested_at) : '—'}</td>
       <td style="font-size:11px;color:var(--ink3);max-width:220px">${esc(r.refund_error || '—')}</td>
@@ -3423,11 +3688,13 @@ function renderManualSettlements(rows) {
     const amount = parseFloat(r.settlement_refund_amount != null
       ? r.settlement_refund_amount : (r.total_amount || 0));
     const bClass = queued ? 'badge-gold' : 'badge-green';
-    const bLabel = queued ? 'Perlu Selesaikan' : 'Selesai';
-    const actions = queued
-      ? `<button class="btn btn-sm btn-success" onclick="completeManualSettlement(${parseInt(r.dispute_id, 10)})">✓ Tandakan Telah Diserahkan</button>`
+    const bLabel = queued ? 'Perlu diselesaikan' : 'Selesai';
+    const waiting = Number(r.settlement_return_required) && !Number(r.return_verified);
+    const actions = queued && waiting
+      ? `<button class="btn btn-sm" onclick="showTab('barang')">Semak pulangan barang</button>`
+      : queued ? `<button class="btn btn-sm btn-success" onclick="completeManualSettlement(${parseInt(r.dispute_id, 10)})">✓ Tandakan Telah Diserahkan</button>`
       : '<span style="font-size:11px;color:var(--ink4)">—</span>';
-    const retBadge = String(r.settlement_return_required) === '1'
+    const retBadge = !waiting && String(r.settlement_return_required) === '1'
       ? ' <span class="badge badge-blue">Pulangan barang</span>' : '';
 
     return `<tr>
@@ -3440,9 +3707,9 @@ function renderManualSettlements(rows) {
         <div style="font-weight:500;font-size:13px">${esc(r.buyer_name)}</div>
         <div style="font-size:11px;color:var(--ink3)">${esc(r.buyer_email || '')}</div>
       </td>
-      <td style="text-align:right;font-weight:600;white-space:nowrap;font-variant-numeric:tabular-nums">RM&nbsp;${isNaN(amount) ? '0.00' : amount.toFixed(2)}</td>
+      <td style="text-align:right;font-weight:600;white-space:nowrap;font-variant-numeric:tabular-nums">RM&nbsp;${isNaN(amount) ? '0.00' : amount.toFixed(2)}<br><small>Asal RM ${Number(r.total_amount).toFixed(2)} · Baki RM ${(r.total_amount-amount).toFixed(2)}</small></td>
       <td style="font-size:12px;white-space:nowrap">${r.payment_type === 'cash' ? 'Tunai' : esc(r.payment_type || '—')}</td>
-      <td style="white-space:nowrap"><span class="badge ${bClass}">${bLabel}</span>${retBadge}</td>
+      <td style="white-space:nowrap"><span class="badge ${bClass}">${waiting && queued ? 'Menunggu pengesahan' : bLabel}</span>${retBadge}</td>
       <td style="font-size:11px;color:var(--ink3);max-width:220px">${esc(r.settlement_notes || '—')}</td>
       <td>${actions}</td>
     </tr>`;
@@ -3534,7 +3801,7 @@ function showToast(msg, type = 'info') {
   setTimeout(() => t.remove(), 3000);
 }
 
-// ── AI Trust Layer: fraud-risk review queue ───────────────────
+// ── Risk Layer: fraud-risk review queue ───────────────────
 async function loadAiRisks() {
   const el = document.getElementById('ai-risk-panel');
   if (!el) return;
@@ -3610,9 +3877,9 @@ let _returnFilter = 'all';
 
 const RET_BADGE = {pending:'badge-gold',   in_transit:'badge-blue',  received:'badge-gold',
                    verified:'badge-green', cancelled:'badge-gray'};
-const RET_LABEL = {pending:'Menunggu',      in_transit:'Dalam Penghantaran',
+const RET_LABEL = {pending:'Menunggu',      in_transit:'Menunggu penjual',
                    received:'Diterima',     verified:'Disahkan',
-                   cancelled:'Dibatalkan'};
+                   cancelled:'Dikecualikan'};
 const RF_BADGE  = {none:'badge-gray',       requested:'badge-gold',
                    pending_return:'badge-blue', processing:'badge-blue',
                    completed:'badge-green', failed:'badge-red'};
@@ -3620,25 +3887,25 @@ const RF_BADGE  = {none:'badge-gray',       requested:'badge-gold',
 async function loadReturns() {
   const tbody = document.getElementById('returns-table-body');
   if (!tbody) return;
-  tbody.innerHTML = '<tr><td colspan="10" style="text-align:center;padding:20px;color:var(--ink3)">' +
-    '<span class="spinner"></span> Memuatkan senarai pulangan barang...</td></tr>';
+  tbody.innerHTML = '<div class="ptu-message"><span class="spinner"></span> Memuatkan pulangan barang…</div>';
   try {
-    const r = await fetch('admin_returns.php?action=get_pending_returns',
+    const history = _returnFilter === 'history';
+    const r = await fetch('admin_returns.php?action=get_pending_returns' + (history ? '&history=1' : ''),
                           {headers: {'Accept':'application/json'}});
     const j = await r.json();
     if (!j.success) throw new Error(j.message || 'unknown error');
+    if (history !== (_returnFilter === 'history')) return;
     _returnRows = j.returns || [];
-    updateReturnCounts();
+    if (!history) updateReturnCounts();
     renderReturns();
   } catch (e) {
-    tbody.innerHTML = '<tr><td colspan="10" style="text-align:center;padding:20px;color:var(--red)">' +
-      'Gagal memuatkan: ' + esc(e.message) + '</td></tr>';
+    tbody.innerHTML = '<div class="ptu-message">Gagal memuatkan senarai. ' + esc(e.message) + '</div>';
     showToast('Gagal memuatkan senarai: ' + e.message, 'error');
   }
 }
 
 function updateReturnCounts() {
-  const c = {pending:0, in_transit:0, received:0};
+  const c = {pending:0, in_transit:0, received:0, overdue:_returnRows.filter(r=>Number(r.overdue)).length};
   _returnRows.forEach(r => { if (c[r.status] !== undefined) c[r.status]++; });
   document.querySelectorAll('#tab-barang [data-cnt]').forEach(el => {
     el.textContent = c[el.getAttribute('data-cnt')] ?? 0;
@@ -3646,67 +3913,87 @@ function updateReturnCounts() {
 }
 
 function filterReturns(btn, st) {
+  const changeList = (_returnFilter === 'history') !== (st === 'history');
   _returnFilter = st;
   document.querySelectorAll('#tab-barang .filter-btn').forEach(b =>
     b.classList.toggle('active', b === btn));
-  renderReturns();
+  if (changeList) loadReturns(); else renderReturns();
 }
 
 function renderReturns() {
   const tbody = document.getElementById('returns-table-body');
   if (!tbody) return;
-  const rows = _returnFilter === 'all' ? _returnRows
-                                      : _returnRows.filter(r => r.status === _returnFilter);
+  const rows = ['all','history'].includes(_returnFilter) ? _returnRows
+                                      : _returnRows.filter(r => _returnFilter === 'overdue' ? Number(r.overdue) : r.status === _returnFilter);
   if (!rows.length) {
-    tbody.innerHTML = '<tr><td colspan="10"><div class="empty-state">' +
-      '<div style="font-size:28px;opacity:.3;margin-bottom:8px">📦</div>' +
-      '<div style="font-weight:500">Tiada rekod pulangan barang</div></div></td></tr>';
+    tbody.innerHTML = '<div class="ptu-panel ptu-message">Tiada pulangan barang untuk penapis ini.</div>';
     return;
   }
-  const fmtDate = s => !s ? '—' : new Date(s).toLocaleString('ms-MY',
-    {day:'2-digit', month:'short', year:'numeric', hour:'2-digit', minute:'2-digit'});
+  const fmtDate = ptuDate;
   const rm    = v => 'RM ' + Number(v || 0).toFixed(2);
-  const badge = (map, s) => '<span class="badge ' + (map[s] || 'badge-gray') + '">' +
-                             '<span class="badge-dot"></span>' + esc(s || '—') + '</span>';
+  const badge = (map, s, label) => '<span class="badge ' + (map[s] || 'badge-gray') + '">' +
+                             '<span class="badge-dot"></span>' + esc(label || s || '—') + '</span>';
   tbody.innerHTML = rows.map(r => {
     const st = r.status;
-    const canReceive = (st === 'pending' || st === 'in_transit');
-    const canVerify  = (st === 'received') && (r.refund_status === 'pending_return');
-    const canWaive   = (st === 'pending' || st === 'in_transit' || st === 'received');
-    const track = r.tracking_number
-      ? esc(r.tracking_number) + (r.carrier ? ' · ' + esc(r.carrier) : '')
-      : '<span style="color:var(--ink4)">Belum dihantar</span>';
-    const refundBadge = r.refund_status
-      ? badge(RF_BADGE, r.refund_status)
-      : '<span class="badge badge-gray"><span class="badge-dot"></span>Tiada bayaran</span>';
+    const manual = !r.payment_id;
+    const active = ['pending','in_transit','received'].includes(st) && r.settlement_status === 'queued';
+    const investigating = r.issue_at && !r.issue_resolved_at;
+    const canVerify = active && !investigating && st === 'received' && r.shipped_at && r.received_at &&
+                      (manual || r.refund_status === 'pending_return');
+    const steps = [
+      [r.shipped_at, 'Pembeli menyerahkan barang'],
+      [r.received_at, 'Penjual menerima barang'],
+      [r.verified_at, 'PTU mengesahkan pulangan']
+    ].filter(([date]) => date).map(([date,label]) =>
+      `<li><span>${label}</span><time>${fmtDate(date)}</time></li>`).join('');
+    const proof = [
+      r.tracking_number && 'No. penjejakan · ' + esc(r.tracking_number),
+      Number(r.has_photo) && `<a target="_blank" rel="noopener" href="admin_returns.php?action=handover_photo&amp;return_id=${Number(r.return_id)}">Lihat bukti penyerahan</a>`,
+      r.seller_issue && `<strong>Isu penjual · ${fmtDate(r.issue_at)}</strong> ${esc(r.seller_issue)}`,
+      r.buyer_reply && 'Jawapan pembeli · ' + esc(r.buyer_reply),
+      Number(r.has_reply_photo) && `<a target="_blank" rel="noopener" href="admin_returns.php?action=reply_photo&amp;return_id=${Number(r.return_id)}">Bukti jawapan</a>`,
+      r.issue_decision && 'Keputusan PTU · ' + esc(r.issue_decision) + ' · ' + fmtDate(r.issue_resolved_at),
+      st === 'cancelled' && esc(r.notes || '')
+    ].filter(Boolean).join('<br>');
+    const refundNames = {none:'Belum diminta', requested:'Diminta', pending_return:'Ditahan', processing:'Dalam proses', completed:'Selesai', failed:'Gagal'};
+    const refundBadge = r.settlement_status === 'completed' ? 'Selesai' : manual
+      ? 'Manual · ' + (active ? 'Ditahan' : 'Menunggu bayaran')
+      : badge(RF_BADGE, r.refund_status, refundNames[r.refund_status]);
     const acts = [];
-    if (canReceive) acts.push('<button class="btn btn-sm" onclick="updateReturnStatus(' + r.return_id + ',\'received\')">Tandakan Diterima</button>');
-    if (canVerify)  acts.push('<button class="btn btn-sm btn-success" onclick="updateReturnStatus(' + r.return_id + ',\'verified\')">Sahkan &amp; Pulangkan</button>');
-    if (canWaive)   acts.push('<button class="btn btn-sm btn-danger"  onclick="waiveReturn(' + r.return_id + ')">Kecualikan</button>');
-    return '<tr>' +
-      '<td>#' + r.return_id + '</td>' +
-      '<td><div style="font-weight:500">' + esc(r.dispute_reason || '—') + '</div>' +
-        '<div style="font-size:11px;color:var(--ink4)">Aduan #' + r.dispute_id +
-        ' · dimohon ' + fmtDate(r.return_requested_at) + '</div></td>' +
-      '<td>' + esc(r.product_name || '—') +
-        '<div style="font-size:11px;color:var(--ink4)">Txn #' + r.transaction_id + '</div></td>' +
-      '<td>' + rm(r.total_amount) + '</td>' +
-      '<td>' + esc(r.buyer_name) +
-        '<div style="font-size:11px;color:var(--ink4)">' + esc(r.buyer_email) + '</div></td>' +
-      '<td>' + esc(r.seller_name || '—') + '</td>' +
-      '<td>' + track + '</td>' +
-      '<td>' + badge(RET_BADGE, RET_LABEL[st] || st) + '</td>' +
-      '<td>' + refundBadge + (r.refund_amount
-        ? ' <span style="font-size:11px;color:var(--ink4)">' + rm(r.refund_amount) + '</span>' : '') + '</td>' +
-      '<td style="text-align:right">' + (acts.join(' ')
-        || '<span style="color:var(--ink4);font-size:11px">—</span>') + '</td>' +
-    '</tr>';
+    if (canVerify) acts.push(`<button class="btn btn-sm btn-success" onclick="updateReturnStatus(${Number(r.return_id)},'verified',${manual})">${manual ? 'Sahkan Pulangan' : 'Sahkan &amp; Proses Bayaran Balik'}</button>`);
+    if (active && investigating) acts.push(`<button class="btn btn-sm" onclick="resolveIssue(${Number(r.return_id)})">Selesaikan Isu</button>`);
+    if (active && !investigating) acts.push(`<button class="btn btn-sm btn-danger" onclick="waiveReturn(${Number(r.return_id)},${manual})">Kecualikan</button>`);
+    return `<article class="ptu-panel return-case">
+      <header class="ptu-lead">
+        <span class="ptu-icon" aria-hidden="true"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"><path d="m3 6 9-4 9 4v12l-9 4-9-4zM3 6l9 5 9-5M12 11v11M7.5 4l9 4.5"/></svg></span>
+        <div><h3>${esc(r.product_name || '—')}</h3>
+          <p>Pesanan #${Number(r.transaction_id)} · Pulangan #${Number(r.return_id)} · ${fmtDate(r.return_requested_at)} MYT</p>
+        </div>
+        <div class="case-status">${investigating ? badge(RET_BADGE,'pending','Dalam siasatan PTU') : badge(RET_BADGE, st, RET_LABEL[st])}</div>
+      </header>
+      <dl class="case-grid">
+        <div><dt>Aduan #${Number(r.dispute_id)}</dt><dd>${esc(r.dispute_reason || '—')}</dd></div>
+        <div><dt>Pembeli</dt><dd>${esc(r.buyer_name)}<small>${esc(r.buyer_email || '')}</small></dd></div>
+        <div><dt>Penjual</dt><dd>${esc(r.seller_name || '—')}</dd></div>
+        <div><dt>Nilai pesanan</dt><dd>${rm(r.total_amount)}</dd></div>
+        <div><dt>Bayaran balik</dt><dd>${rm(r.refund_amount)}<small>${refundBadge}</small></dd></div>
+      </dl>
+      <div class="case-body">
+        <div><h4>Bukti dan pengesahan</h4>
+          ${steps ? `<ol>${steps}</ol>` : '<p>Belum ada rekod penyerahan.</p>'}
+          ${proof ? `<p class="case-proof">${proof}</p>` : ''}
+        </div>
+        ${r.due_at || acts.length ? `<div class="case-next">
+          ${r.due_at ? `<div class="case-due ${Number(r.overdue)?'late':''}">${Number(r.overdue)?'Lewat · Perhatian PTU':'Tarikh akhir tindakan'}<strong>${fmtDate(r.due_at)} MYT</strong></div>` : ''}
+          <div class="case-actions">${acts.join('')}</div>
+        </div>` : ''}
+      </div>
+    </article>`;
   }).join('');
 }
 
-async function updateReturnStatus(returnId, newStatus) {
-  const label = RET_LABEL[newStatus] || newStatus;
-  if (!confirm('Sahkan status pulangan #' + returnId + ' → ' + label + '?')) return;
+async function updateReturnStatus(returnId, newStatus, manual) {
+  if (!confirm('Sahkan pemulangan #' + returnId + '? ' + (manual ? 'Wang perlu diserahkan secara manual.' : 'Bayaran balik akan diproses.'))) return;
   const fd = new FormData();
   fd.append('return_id', returnId);
   fd.append('status', newStatus);
@@ -3715,13 +4002,26 @@ async function updateReturnStatus(returnId, newStatus) {
     const r = await fetch('admin_returns.php?action=update_return_status',
                           {method: 'POST', body: fd});
     const j = await r.json();
-    if (j.success) { showToast(j.message || 'OK', 'success'); loadReturns(); }
+    if (j.success) { showToast(j.message || 'OK', j.warning ? 'error' : 'success'); loadReturns(); }
     else showToast(j.message || 'Gagal', 'error');
   } catch (e) { showToast('Ralat: ' + e.message, 'error'); }
 }
 
-async function waiveReturn(returnId) {
-  const reason = prompt('Sebab kecualikan pemulangan barang (wajib):');
+async function resolveIssue(returnId) {
+  const reason = prompt('Nyatakan keputusan PTU untuk pembeli dan penjual. Pengesahan penjual akan dibuka semula.');
+  if (!reason?.trim()) return;
+  try {
+    const r = await fetch('admin_returns.php?action=resolve_issue', {
+      method:'POST', body:new URLSearchParams({return_id:returnId, reason})
+    });
+    const j = await r.json();
+    showToast(j.message, j.success ? 'success' : 'error');
+    if (j.success) loadReturns();
+  } catch { showToast('Semak semula status isu.', 'error'); }
+}
+
+async function waiveReturn(returnId, manual) {
+  const reason = prompt((manual ? 'Wang perlu diserahkan secara manual.' : 'Bayaran balik akan diproses.') + ' Nyatakan sebab pengecualian (wajib).');
   if (!reason) return;
   const fd = new FormData();
   fd.append('return_id', returnId);
@@ -3730,7 +4030,7 @@ async function waiveReturn(returnId) {
     const r = await fetch('admin_returns.php?action=waive_return',
                           {method: 'POST', body: fd});
     const j = await r.json();
-    if (j.success) { showToast(j.message || 'OK', 'success'); loadReturns(); }
+    if (j.success) { showToast(j.message || 'OK', j.warning ? 'error' : 'success'); loadReturns(); }
     else showToast(j.message || 'Gagal', 'error');
   } catch (e) { showToast('Ralat: ' + e.message, 'error'); }
 }

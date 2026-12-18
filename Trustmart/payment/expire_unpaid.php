@@ -141,13 +141,12 @@ foreach ($cashCandidates as $txnId) {
             continue;
         }
 
-        // Restore stock / sold_count.
+        // Release reserved stock.
         $pdo->prepare(
             "UPDATE products
-                SET stock = stock + ?,
-                    sold_count = GREATEST(sold_count - ?, 0)
+                SET stock = stock + ?
               WHERE product_id = ?"
-        )->execute([$txn['quantity'], $txn['quantity'], $txn['product_id']]);
+        )->execute([$txn['quantity'], $txn['product_id']]);
 
         // Cancel the abandoned cash order. payment_status stays 'unpaid_cash'
         // so the record reads "cancelled before cash was ever received".

@@ -9,6 +9,7 @@ require_once __DIR__ . '/../includes/auth_check.php';
 require_once __DIR__ . '/../config/db.php';
 require_once __DIR__ . '/../config/payment.php';
 
+refresh_session_user($pdo);
 require_role(['pentadbir']);
 
 $user = current_user();
@@ -20,6 +21,22 @@ if (isset($_GET['action'])) {
 
     switch ($_GET['action']) {
 
+        case 'reply_photo':
+        case 'handover_photo':
+            $column = $_GET['action']==='reply_photo' ? 'reply_jpeg' : 'handover_jpeg';
+            $stmt = $pdo->prepare("SELECT $column FROM return_shipments WHERE return_id=?");
+            $stmt->execute([(int)($_GET['return_id'] ?? 0)]);
+            $photo = $stmt->fetchColumn();
+            header('Cache-Control: private, no-store');
+            if (!$photo) {
+                http_response_code(404);
+                exit;
+            }
+            header('Content-Type: image/jpeg');
+            header('Content-Disposition: inline; filename="bukti-penyerahan.jpg"');
+            echo $photo;
+            exit;
+
         // ── Get all pending returns ───────────────────────────
         case 'get_pending_returns':
             try {
@@ -28,6 +45,9 @@ if (isset($_GET['action'])) {
                 // payments directly would duplicate every return row. Collapse to
                 // the single latest completed payment per transaction via a
                 // derived table so one return always yields exactly one row.
+                $where = isset($_GET['history'])
+                    ? "rs.status IN ('verified','cancelled')"
+                    : "rs.status IN ('pending','in_transit','received')";
                 $stmt = $pdo->query("
                     SELECT
                         rs.return_id,
@@ -39,20 +59,24 @@ if (isset($_GET['action'])) {
                         rs.return_requested_at,
                         rs.shipped_at,
                         rs.received_at,
-                        rs.notes,
+                        rs.notes, rs.seller_issue, rs.issue_at, rs.verified_at,
+                        rs.handover_jpeg IS NOT NULL AS has_photo,
+                        d.settlement_status, t.payment_type,
                         d.title AS dispute_reason,
                         t.total_amount,
-                        p.name AS product_name,
+                        t.item_name AS product_name, rs.issue_decision,rs.issue_resolved_at,rs.issue_resolved_by,
+                        rs.buyer_reply,rs.replied_at,rs.reply_jpeg IS NOT NULL AS has_reply_photo,
+                        dl.due_at,dl.due_at<NOW() AS overdue,
                         buyer.full_name AS buyer_name,
                         buyer.email AS buyer_email,
                         seller.full_name AS seller_name,
                         pay.payment_id,
                         pay.refund_status,
-                        pay.amount AS refund_amount
+                        COALESCE(d.settlement_refund_amount,pay.amount,t.total_amount) AS refund_amount
                     FROM return_shipments rs
                     JOIN disputes d ON d.dispute_id = rs.dispute_id
                     JOIN transactions t ON t.transaction_id = rs.transaction_id
-                    JOIN products p ON p.product_id = t.product_id
+                    JOIN return_deadlines dl ON dl.return_id=rs.return_id
                     JOIN users buyer ON buyer.user_id = t.buyer_id
                     JOIN users seller ON seller.user_id = t.seller_id
                     LEFT JOIN (
@@ -61,12 +85,12 @@ if (isset($_GET['action'])) {
                           JOIN (
                               SELECT transaction_id, MAX(payment_id) AS latest_id
                                 FROM payments
-                               WHERE status = 'completed'
+                               WHERE status IN ('completed','refunded')
                                GROUP BY transaction_id
                           ) lp ON lp.latest_id = p2.payment_id
                     ) pay ON pay.transaction_id = t.transaction_id
-                    WHERE rs.status IN ('pending', 'in_transit', 'received')
-                    ORDER BY rs.return_requested_at DESC
+                    WHERE {$where}
+                    ORDER BY overdue DESC,rs.return_requested_at DESC
                 ");
 
                 echo json_encode([
@@ -80,184 +104,83 @@ if (isset($_GET['action'])) {
             }
             exit;
 
-        // ── Update return status ──────────────────────────────
+        case 'resolve_issue':
         case 'update_return_status':
-            $return_id = (int)($_POST['return_id'] ?? 0);
-            $new_status = trim($_POST['status'] ?? '');
-            $admin_notes = trim($_POST['notes'] ?? '');
-
-            $valid_statuses = ['in_transit', 'received', 'verified', 'cancelled'];
-            if (!in_array($new_status, $valid_statuses, true)) {
-                http_response_code(422);
-                die(json_encode(['success' => false, 'message' => 'Status tidak sah']));
-            }
-
-            try {
-                $pdo->beginTransaction();
-
-                // Lock return record
-                $stmt = $pdo->prepare("
-                    SELECT rs.*, pay.payment_id, pay.refund_status
-                    FROM return_shipments rs
-                    JOIN payments pay ON pay.transaction_id = rs.transaction_id
-                        AND pay.status = 'completed'
-                    WHERE rs.return_id = ?
-                    FOR UPDATE
-                ");
-                $stmt->execute([$return_id]);
-                $return_record = $stmt->fetch(PDO::FETCH_ASSOC);
-
-                if (!$return_record) {
-                    $pdo->rollBack();
-                    http_response_code(404);
-                    die(json_encode(['success' => false, 'message' => 'Rekod pemulangan barang tidak ditemui']));
-                }
-
-                // Update return status with timestamp
-                $timestamp_field = match($new_status) {
-                    'in_transit' => 'shipped_at',
-                    'received' => 'received_at',
-                    'verified' => 'verified_at',
-                    default => null
-                };
-
-                $update_sql = "
-                    UPDATE return_shipments
-                    SET status = ?,
-                        notes = CONCAT(COALESCE(notes, ''), '\n[', NOW(), '] Admin: ', ?)
-                ";
-
-                if ($timestamp_field) {
-                    $update_sql .= ", $timestamp_field = CURRENT_TIMESTAMP";
-                }
-
-                $update_sql .= " WHERE return_id = ?";
-
-                $pdo->prepare($update_sql)->execute([
-                    $new_status,
-                    $admin_notes ?: 'Status dikemas kini kepada ' . $new_status,
-                    $return_id
-                ]);
-
-                // If verified, process the refund
-                if ($new_status === 'verified' && $return_record['refund_status'] === 'pending_return') {
-                    // Change refund status from pending_return to requested
-                    $pdo->prepare("
-                        UPDATE payments
-                        SET refund_status = 'requested'
-                        WHERE payment_id = ?
-                          AND refund_status = 'pending_return'
-                    ")->execute([$return_record['payment_id']]);
-
-                    $pdo->commit();
-
-                    // Process refund now that return is verified
-                    $refund_result = process_payment_refund(
-                        $pdo,
-                        $return_record['payment_id'],
-                        'Pemulangan barang disahkan oleh pentadbir - pemulangan wang diteruskan',
-                        'admin'
-                    );
-
-                    if ($refund_result['success']) {
-                        echo json_encode([
-                            'success' => true,
-                            'message' => 'Pemulangan barang disahkan dan pemulangan wang diproses: ' . $refund_result['message']
-                        ]);
-                    } else {
-                        echo json_encode([
-                            'success' => true,
-                            'message' => 'Pemulangan barang disahkan tetapi pemulangan wang gagal: ' . $refund_result['error'],
-                            'warning' => true
-                        ]);
-                    }
-                } else {
-                    $pdo->commit();
-                    echo json_encode([
-                        'success' => true,
-                        'message' => 'Status pemulangan barang dikemas kini kepada ' . $new_status
-                    ]);
-                }
-
-            } catch (PDOException $e) {
-                if ($pdo->inTransaction()) {
-                    $pdo->rollBack();
-                }
-                error_log('[update_return_status] ' . $e->getMessage());
-                http_response_code(500);
-                echo json_encode(['success' => false, 'message' => 'Ralat pangkalan data']);
-            }
-            exit;
-
-        // ── Waive return requirement ──────────────────────────
         case 'waive_return':
-            $return_id = (int)($_POST['return_id'] ?? 0);
-            $waive_reason = trim($_POST['reason'] ?? '');
-
-            if (!$waive_reason) {
+            $resolve = $_GET['action']==='resolve_issue';
+            $waive = $_GET['action'] === 'waive_return';
+            $id = (int)($_POST['return_id'] ?? 0);
+            $reason = trim((string)($_POST['reason'] ?? ''));
+            if ($_SERVER['REQUEST_METHOD'] !== 'POST' || !$id ||
+                (($waive || $resolve) ? ($reason === '' || mb_strlen($reason) > 500) : ($_POST['status'] ?? '') !== 'verified')) {
                 http_response_code(422);
-                die(json_encode(['success' => false, 'message' => 'Sila berikan sebab']));
+                exit(json_encode(['success'=>false, 'message'=>'Tindakan tidak sah. Keputusan memerlukan sebab (1–500 aksara).']));
             }
-
             try {
                 $pdo->beginTransaction();
-
-                $stmt = $pdo->prepare("
-                    SELECT rs.*, pay.payment_id, pay.refund_status
-                    FROM return_shipments rs
-                    JOIN payments pay ON pay.transaction_id = rs.transaction_id
-                        AND pay.status = 'completed'
-                    WHERE rs.return_id = ?
-                    FOR UPDATE
-                ");
-                $stmt->execute([$return_id]);
-                $return_record = $stmt->fetch(PDO::FETCH_ASSOC);
-
-                if (!$return_record) {
-                    $pdo->rollBack();
-                    http_response_code(404);
-                    die(json_encode(['success' => false, 'message' => 'Rekod pemulangan barang tidak ditemui']));
+                $stmt = $pdo->prepare("SELECT r.issue_at,r.issue_resolved_at,r.status,r.dispute_id,r.transaction_id,r.shipped_at,r.received_at,
+                        d.settlement_status,d.settlement_return_required,t.payment_status
+                    FROM return_shipments r
+                    JOIN disputes d ON d.dispute_id=r.dispute_id AND d.transaction_id=r.transaction_id
+                    JOIN transactions t ON t.transaction_id=r.transaction_id
+                    WHERE r.return_id=? FOR UPDATE");
+                $stmt->execute([$id]);
+                $row = $stmt->fetch();
+                if (!$row || $row['settlement_status'] !== 'queued' || !$row['settlement_return_required']
+                    || !in_array($row['status'], ['pending','in_transit','received'], true)) {
+                    throw new DomainException('Rekod pemulangan tidak tersedia atau telah disemak.');
+                }
+                $open = $row['issue_at'] && !$row['issue_resolved_at'];
+                if ($resolve) {
+                    if (!$open || $row['status'] !== 'in_transit') {
+                        throw new DomainException('Tiada isu terbuka.');
+                    }
+                    $pdo->prepare('UPDATE return_shipments SET issue_decision=?,issue_resolved_by=?,issue_resolved_at=NOW()
+                                   WHERE return_id=?')->execute([$reason,$user['user_id'],$id]);
+                    $pdo->commit();
+                    exit(json_encode(['success'=>true,'message'=>'Keputusan direkod. Menunggu pengesahan penjual.']));
+                }
+                if ($open) throw new DomainException('Selesaikan siasatan PTU dahulu.');
+                if (!$waive && ($row['status'] !== 'received' || !$row['shipped_at'] || !$row['received_at'])) {
+                    throw new DomainException('Pengesahan pembeli dan penjual diperlukan dahulu.');
+                }
+                $stmt = $pdo->prepare("SELECT payment_id,refund_status FROM payments
+                    WHERE transaction_id=? AND status='completed' ORDER BY payment_id DESC LIMIT 1 FOR UPDATE");
+                $stmt->execute([$row['transaction_id']]);
+                $payment = $stmt->fetch();
+                if ($payment ? $payment['refund_status'] !== 'pending_return'
+                             : !in_array($row['payment_status'], ['paid','paid_cash'], true)) {
+                    throw new DomainException('Status bayaran tidak sepadan. Semak rekod bayaran dahulu.');
                 }
 
-                // Cancel return requirement
-                $pdo->prepare("
-                    UPDATE return_shipments
-                    SET status = 'cancelled',
-                        notes = CONCAT(COALESCE(notes, ''), '\n[', NOW(), '] Pentadbir kecualikan pemulangan barang: ', ?)
-                    WHERE return_id = ?
-                ")->execute([$waive_reason, $return_id]);
-
-                // Change payment refund status to requested (bypass return hold)
-                $pdo->prepare("
-                    UPDATE payments
-                    SET refund_status = 'requested'
-                    WHERE payment_id = ?
-                      AND refund_status = 'pending_return'
-                ")->execute([$return_record['payment_id']]);
-
+                $note = $waive ? 'PTU mengecualikan pemulangan: ' . $reason : 'PTU mengesahkan pemulangan.';
+                $pdo->prepare("UPDATE return_shipments
+                    SET status=?, reviewed_by=?, verified_at=IF(?=1,NULL,NOW()),
+                        notes=CONCAT_WS(CHAR(10),notes,CONCAT(NOW(),' ',?))
+                    WHERE return_id=?")->execute([$waive ? 'cancelled' : 'verified', $user['user_id'], (int)$waive, $note, $id]);
+                if ($waive) {
+                    // The manual and online refund gates both consult this flag.
+                    $pdo->prepare('UPDATE disputes SET settlement_return_required=0 WHERE dispute_id=?')
+                        ->execute([$row['dispute_id']]);
+                }
+                if ($payment) {
+                    $pdo->prepare("UPDATE payments SET refund_status='requested' WHERE payment_id=?")
+                        ->execute([$payment['payment_id']]);
+                }
                 $pdo->commit();
-
-                // Process refund
-                $refund_result = process_payment_refund(
-                    $pdo,
-                    $return_record['payment_id'],
-                    'Pemulangan barang dikecualikan oleh pentadbir: ' . $waive_reason,
-                    'admin'
-                );
-
-                echo json_encode([
-                    'success' => true,
-                    'message' => 'Pemulangan barang dikecualikan dan pemulangan wang diproses',
-                    'refund_result' => $refund_result
-                ]);
-
-            } catch (PDOException $e) {
-                if ($pdo->inTransaction()) {
-                    $pdo->rollBack();
+                if (!$payment) {
+                    echo json_encode(['success'=>true, 'message'=>'Semakan direkodkan. Serahkan wang kepada pembeli dan sahkan di Pulangan Wang.']);
+                    exit;
                 }
-                error_log('[waive_return] ' . $e->getMessage());
-                http_response_code(500);
-                echo json_encode(['success' => false, 'message' => 'Ralat pangkalan data']);
+                $result = process_payment_refund($pdo, $payment['payment_id'], $note, 'admin');
+                echo json_encode(['success'=>true, 'warning'=>!$result['success'],
+                    'message'=>$result['success'] ? $result['message'] : 'Semakan disimpan. Bayaran balik gagal. Semak Pulangan Wang.']);
+            } catch (Throwable $e) {
+                if ($pdo->inTransaction()) $pdo->rollBack();
+                $known = $e instanceof DomainException;
+                if (!$known) error_log('[return_review] ' . $e->getMessage());
+                http_response_code($known ? 409 : 500);
+                echo json_encode(['success'=>false,'message'=>$known ? $e->getMessage() : 'Semak status pulangan sebelum mencuba lagi.']);
             }
             exit;
 

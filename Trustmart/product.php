@@ -84,6 +84,14 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_GET['action'])
             die(json_encode(['success' => false, 'message' => 'Stok tidak mencukupi.']));
         }
 
+        // Compare the price shown to the buyer with the locked DECIMAL value.
+        if (($_POST['expected_price'] ?? null) !== (string)$p['price']) {
+            $pdo->rollBack();
+            http_response_code(409);
+            exit(json_encode(['success'=>false, 'reload'=>true,
+                'message'=>'Harga telah berubah. Semak harga baharu sebelum memesan semula.']));
+        }
+
         // Prevent buying your own product (trust score manipulation).
         if ((int) $p['seller_id'] === (int) $user['user_id']) {
             $pdo->rollBack();
@@ -107,10 +115,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_GET['action'])
 
         $stock_stmt = $pdo->prepare(
             'UPDATE products
-                SET stock = stock - ?, sold_count = sold_count + ?
+                SET stock = stock - ?
               WHERE product_id = ? AND status = ? AND stock >= ?'
         );
-        $stock_stmt->execute([$qty, $qty, $product_id, 'Aktif', $qty]);
+        $stock_stmt->execute([$qty, $product_id, 'Aktif', $qty]);
 
         if ($stock_stmt->rowCount() !== 1) {
             $pdo->rollBack();
@@ -186,7 +194,7 @@ $stmt = $pdo->prepare(
             u.is_verified, u.is_active,
             COALESCE(NULLIF(u.matric_no, \'\'), u.staff_no) AS seller_ident,
             tp.profile_role             AS trust_role,
-            tp.score                    AS trust_score,
+            ' . TRUST_CURRENT_SQL . ' AS trust_score,
             tp.raw_score                AS trust_raw_score,
             tp.confidence               AS trust_confidence,
             tp.confidence_label         AS trust_confidence_label,
@@ -257,7 +265,7 @@ $stmt = $pdo->prepare(
        FROM reviews r
        JOIN transactions t ON r.transaction_id = t.transaction_id
        JOIN users u         ON r.buyer_id       = u.user_id
-      WHERE t.product_id = ?
+      WHERE t.product_id = ? AND t.status = \'Selesai\'
       ORDER BY r.created_at DESC
       LIMIT 10'
 );
@@ -270,7 +278,7 @@ $stmt = $pdo->prepare(
     'SELECT COUNT(*) AS review_count, COALESCE(AVG(r.rating), 0) AS avg_rating
        FROM reviews r
        JOIN transactions t ON r.transaction_id = t.transaction_id
-      WHERE t.product_id = ?'
+      WHERE t.product_id = ? AND t.status = \'Selesai\''
 );
 $stmt->execute([$product_id]);
 $review_summary = $stmt->fetch();
@@ -597,6 +605,7 @@ async function placeOrder(event) {
             headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
             body:    new URLSearchParams({
                 quantity: qty,
+        expected_price: UNIT_PRICE.toFixed(2),
                 payment_type: paymentType
             }),
         });
@@ -607,7 +616,8 @@ async function placeOrder(event) {
             setTimeout(() => window.location.href = data.redirect, 1000);
         } else {
             showToast(data.message, 'error');
-            btn.disabled    = false;
+            if (data.reload) return setTimeout(() => location.reload(), 2200);
+        btn.disabled    = false;
             btn.textContent = 'Buat Pesanan';
         }
     } catch (e) {

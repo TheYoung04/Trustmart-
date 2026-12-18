@@ -21,6 +21,7 @@ if (!payment_simulation_allowed()) {
 
 // ── Authentication gate ───────────────────────────────────────
 // Only a logged-in buyer/seller may drive a simulated payment.
+refresh_session_user($pdo);
 require_role(['pembeli', 'penjual']);
 
 // Verify payment reference parameter
@@ -32,7 +33,7 @@ if ($payment_ref === null) {
 // Fetch payment details
 $stmt = $pdo->prepare("
     SELECT p.*, t.buyer_id, t.total_amount, t.product_id,
-           pr.name AS product_name, u.full_name AS username
+           t.item_name AS product_name, u.full_name AS username
     FROM payments p
     JOIN transactions t ON t.transaction_id = p.transaction_id
     JOIN products pr ON pr.product_id = t.product_id

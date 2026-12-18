@@ -5,15 +5,40 @@
  * User returns here after payment (success or failure)
  */
 
-session_start();
-require_once __DIR__ . '/../config/db.php';
 require_once __DIR__ . '/../config/payment.php';
-require_once __DIR__ . '/../includes/auth_check.php';
 
-require_role(['pembeli', 'penjual']);
-
+// A return from ToyyibPay can omit the SameSite=Strict cookie. Starting PHP's
+// session now would overwrite the buyer's session with an anonymous one.
+// Render a document first so the next navigation starts on TrustMart itself.
+// A server-side 302 would still be part of the cross-site redirect chain.
 $payment_ref = payment_input('ref', 64, '/^[A-Za-z0-9_\-]+$/');
 $status      = payment_input('status', 16, '/^[a-z]+$/');
+if ($payment_ref && !isset($_COOKIE[session_name()]) && !isset($_GET['resume'])) {
+    header('Cache-Control: no-store');
+    header('Referrer-Policy: no-referrer');
+    header("Content-Security-Policy: default-src 'none'; base-uri 'none'; frame-ancestors 'none'");
+    // Only retry once. Expired sessions still go through the normal login guard.
+    $next = htmlspecialchars('return.php?' . http_build_query([
+        'ref' => $payment_ref, 'status' => $status, 'resume' => 1,
+    ]), ENT_QUOTES, 'UTF-8');
+    ?>
+    <!doctype html>
+    <html lang="ms">
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta http-equiv="refresh" content="0;url=<?= $next ?>">
+    <title>Status Pembayaran | TrustMart</title>
+    <p>Menyemak status pembayaran… <a href="<?= $next ?>">Lihat status pembayaran</a></p>
+    </html>
+    <?php
+    exit;
+}
+
+require_once __DIR__ . '/../config/db.php';
+require_once __DIR__ . '/../includes/auth_check.php';
+
+refresh_session_user($pdo);
+require_role(['pembeli', 'penjual']);
 
 if (empty($payment_ref)) {
     $_SESSION['error_msg'] = 'Rujukan pembayaran tidak sah';
@@ -24,7 +49,7 @@ if (empty($payment_ref)) {
 // Fetch payment details
 $stmt = $pdo->prepare("
     SELECT p.*, t.transaction_id, t.buyer_id, t.total_amount,
-           pr.name AS product_name
+           t.item_name AS product_name
     FROM payments p
     JOIN transactions t ON t.transaction_id = p.transaction_id
     JOIN products pr ON pr.product_id = t.product_id
@@ -49,7 +74,18 @@ require_once __DIR__ . '/../includes/header.php';
 
 <div class="container" style="max-width: 600px; margin: 40px auto; text-align: center;">
     
-    <?php if ($payment['status'] === 'completed'): ?>
+    <?php if ($payment['status'] === 'refunded' || $payment['refund_status'] === 'completed'): ?>
+        <section style="padding:30px;background:#eaf4ff;border-radius:12px">
+            <h2>Bayaran balik <?= $payment['status']==='refunded' ? 'penuh' : 'sebahagian' ?> selesai</h2>
+            <p>Jumlah asal RM <?= number_format($payment['amount'],2) ?> · Dipulangkan RM <?= number_format($payment['refund_amount'] ?? $payment['amount'],2) ?></p>
+            <a href="../dashboard/buyer.php?tab=orders">Lihat Pesanan Saya</a>
+        </section>
+    <?php elseif ($payment['refund_status'] !== 'none'): ?>
+        <h2><?= match ($payment['refund_status']) {
+            'failed'=>'Bayaran balik memerlukan semakan PTU', 'pending_return'=>'Menunggu pemulangan barang',
+            default=>'Bayaran balik dalam proses'} ?></h2>
+        <a href="../dashboard/buyer.php?tab=orders">Lihat Pesanan Saya</a>
+    <?php elseif ($payment['status'] === 'completed'): ?>
         <!-- Payment Success -->
         <div style="padding: 40px; background: #d4edda; border: 2px solid #28a745; border-radius: 12px;">
             <div style="font-size: 64px; margin-bottom: 20px;">✅</div>
@@ -89,7 +125,7 @@ require_once __DIR__ . '/../includes/header.php';
             </div>
         </div>
         
-    <?php elseif ($payment['status'] === 'failed' || $status === 'failed'): ?>
+    <?php elseif ($payment['status'] === 'failed'): ?>
         <!-- Payment Failed -->
         <div style="padding: 40px; background: #f8d7da; border: 2px solid #dc3545; border-radius: 12px;">
             <div style="font-size: 64px; margin-bottom: 20px;">❌</div>

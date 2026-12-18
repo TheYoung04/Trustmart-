@@ -36,16 +36,17 @@ if (isset($_GET['action'])) {
         // ── FIX H4: Confirm cash payment receipt ──────────────
         case 'confirm_cash_payment':
             $txn_id = (int)($_POST['transaction_id'] ?? 0);
-            $amount_received = (float)($_POST['amount_received'] ?? 0);
-            $payment_method_detail = trim($_POST['payment_method_detail'] ?? 'Serah tangan');
-            $seller_notes = trim($_POST['seller_notes'] ?? '');
-            
+            if ($_SERVER['REQUEST_METHOD'] !== 'POST' || ($_POST['confirm_order'] ?? '') !== '1') {
+                http_response_code(422);
+                die(json_encode(['success' => false, 'message' => 'Muat semula halaman untuk mengesahkan bayaran dan pesanan bersama.']));
+            }
+
             try {
                 $pdo->beginTransaction();
                 
                 // Lock transaction
                 $stmt = $pdo->prepare("
-                    SELECT t.transaction_id, t.total_amount, t.payment_type, t.payment_status
+                    SELECT t.transaction_id, t.total_amount, t.payment_type, t.payment_status, t.status
                     FROM transactions t
                     WHERE t.transaction_id = ? AND t.seller_id = ?
                     FOR UPDATE
@@ -58,7 +59,7 @@ if (isset($_GET['action'])) {
                     http_response_code(404);
                     die(json_encode(['success' => false, 'message' => 'Pesanan tidak ditemui']));
                 }
-                
+
                 if ($txn['payment_type'] !== 'cash') {
                     $pdo->rollBack();
                     http_response_code(422);
@@ -71,23 +72,21 @@ if (isset($_GET['action'])) {
                     die(json_encode(['success' => false, 'message' => 'Pembayaran tunai sudah disahkan atau tidak perlu pengesahan']));
                 }
                 
-                // Validate amount
-                if ($amount_received <= 0 || abs($amount_received - $txn['total_amount']) > 0.01) {
+                if ($txn['status'] !== 'Menunggu' || $txn['total_amount'] <= 0) {
                     $pdo->rollBack();
                     http_response_code(422);
-                    die(json_encode([
-                        'success' => false, 
-                        'message' => 'Jumlah yang diterima tidak sepadan dengan jumlah pesanan (RM' . number_format($txn['total_amount'], 2) . ')'
-                    ]));
+                    die(json_encode(['success' => false, 'message' => 'Pesanan ini tidak boleh disahkan.']));
                 }
-                
-                // Update transaction payment status
+
+                // The locked order supplies the exact decimal amount. Only the buyer
+                // can subsequently mark the order as received (Selesai).
                 $pdo->prepare("
                     UPDATE transactions
-                    SET payment_status = 'paid_cash'
-                    WHERE transaction_id = ?
+                       SET payment_status = 'paid_cash', paid_at = CURRENT_TIMESTAMP,
+                           status = 'Disahkan', confirmed_at = CURRENT_TIMESTAMP
+                     WHERE transaction_id = ?
                 ")->execute([$txn_id]);
-                
+
                 // Update / create cash_payments record.
                 // L6: legacy cash orders created before the after_cash_transaction_insert
                 // trigger have NO cash_payments row, so a plain UPDATE matched 0 rows and
@@ -106,16 +105,16 @@ if (isset($_GET['action'])) {
                         payment_method_detail = VALUES(payment_method_detail)
                 ")->execute([
                     $txn_id,
-                    $seller_notes ?: 'Cash payment confirmed by seller',
-                    $amount_received,
-                    $payment_method_detail
+                    'Bayaran tunai penuh dan pesanan disahkan oleh penjual',
+                    $txn['total_amount'],
+                    'Serah tangan'
                 ]);
                 
                 $pdo->commit();
                 
                 echo json_encode([
                     'success' => true,
-                    'message' => 'Pembayaran tunai telah disahkan. Anda kini boleh mengesahkan pesanan.'
+                    'message' => 'Bayaran tunai dan pesanan telah disahkan. Menunggu pengesahan penerimaan pembeli.'
                 ]);
                 
             } catch (PDOException $e) {
@@ -273,6 +272,14 @@ if (isset($_GET['action'])) {
             }
 
             try {
+                $pdo->beginTransaction();
+                $lock = $pdo->prepare('SELECT stock,image_path FROM products WHERE product_id=? AND seller_id=? FOR UPDATE');
+                $lock->execute([$product_id,$seller_id]);
+                $current = $lock->fetch();
+                if (!$current || (string)$current['stock'] !== ($_POST['expected_stock'] ?? null)
+                    || $current['image_path'] !== $existing['image_path']) {
+                    throw new DomainException('Stok atau gambar sudah berubah. Muat semula produk sebelum menyunting.');
+                }
                 $pdo->prepare(
                     'UPDATE products
                         SET name=?, category=?, description=?,
@@ -284,6 +291,7 @@ if (isset($_GET['action'])) {
                     $product_id, $seller_id,
                 ]);
 
+                $pdo->commit();
                 if ($staged_image_path && $old_image_path) {
                     $old_file = __DIR__ . '/../uploads/' . $old_image_path;
                     if (is_file($old_file) && !unlink($old_file)) {
@@ -295,12 +303,17 @@ if (isset($_GET['action'])) {
                     'success' => true,
                     'message' => 'Produk berjaya dikemas kini.',
                 ]);
-            } catch (PDOException $e) {
+            } catch (PDOException | DomainException $e) {
+                if ($pdo->inTransaction()) $pdo->rollBack();
                 if ($staged_image_path) {
                     $staged_file = __DIR__ . '/../uploads/' . $staged_image_path;
                     if (is_file($staged_file)) {
                         unlink($staged_file);
                     }
+                }
+                if ($e instanceof DomainException) {
+                    http_response_code(409);
+                    exit(json_encode(['success'=>false,'message'=>$e->getMessage()]));
                 }
                 error_log('[edit_product] ' . $e->getMessage());
                 http_response_code(500);
@@ -390,7 +403,7 @@ if (isset($_GET['action'])) {
                 // transitions now serialize on the same transaction row.
                 $stmt = $pdo->prepare(
                     'SELECT transaction_id, product_id, quantity, status,
-                            payment_type, payment_status, total_amount
+                            payment_type, payment_status, total_amount, payment_reference
                        FROM transactions
                       WHERE transaction_id = ? AND seller_id = ?
                       FOR UPDATE'
@@ -405,6 +418,21 @@ if (isset($_GET['action'])) {
                         'success' => false,
                         'message' => 'Pesanan tidak ditemui.',
                     ]));
+                }
+
+                if ($new_status === 'Dibatalkan' && $txn['payment_status'] === 'paid_cash') {
+                    $pdo->rollBack();
+                    http_response_code(409);
+                    exit(json_encode(['success'=>false,'message'=>'Tunai sudah diterima. Minta pembeli laporkan masalah untuk semakan PTU.']));
+                }
+                // PTU owns settlement once a physical return has been requested.
+                $returnCheck = $pdo->prepare("SELECT 1 FROM disputes d LEFT JOIN return_shipments r ON r.dispute_id=d.dispute_id
+                    WHERE d.transaction_id=? AND (d.status<>'Selesai' OR d.settlement_status='queued' OR r.return_id IS NOT NULL) LIMIT 1 FOR UPDATE");
+                $returnCheck->execute([$txn_id]);
+                if ($returnCheck->fetchColumn()) {
+                    $pdo->rollBack();
+                    http_response_code(409);
+                    die(json_encode(['success'=>false,'message'=>'Pesanan ini dalam penyelesaian PTU.']));
                 }
 
                 // Block confirmation of unpaid online orders
@@ -428,7 +456,7 @@ if (isset($_GET['action'])) {
                     http_response_code(422);
                     die(json_encode([
                         'success' => false,
-                        'message' => 'Sila sahkan penerimaan pembayaran tunai terlebih dahulu sebelum mengesahkan pesanan.',
+                        'message' => 'Gunakan butang Sahkan Tunai selepas menerima bayaran penuh.',
                         'action_required' => 'confirm_cash_payment'
                     ]));
                 }
@@ -469,17 +497,15 @@ if (isset($_GET['action'])) {
                     if ($txn['status'] === 'Menunggu') {
                         $pdo->prepare(
                             'UPDATE products
-                                SET stock      = stock + ?,
-                                    sold_count = GREATEST(sold_count - ?, 0)
+                                SET stock      = stock + ?
                               WHERE product_id = ?'
                         )->execute([
-                            $txn['quantity'],
                             $txn['quantity'],
                             $txn['product_id'],
                         ]);
                     } else {
                         // Cancelling an already-confirmed order: goods already left,
-                        // so no stock movement. Log it so the retained sold_count /
+                        // so no stock movement. Log it so the retained
                         // reduced stock is explainable during reconciliation.
                         error_log("[update_order_status] L3 no-restock txn={$txn_id} cancelled from {$txn['status']} (goods already confirmed/dispatched)");
                     }
@@ -490,7 +516,7 @@ if (isset($_GET['action'])) {
                     $pdo->prepare(
                         'UPDATE payments
                             SET status = \'failed\',
-                                gateway_response = ?
+                                gateway_response = COALESCE(gateway_response, ?)
                           WHERE transaction_id = ?
                             AND status = \'pending\''
                     )->execute([
@@ -504,7 +530,7 @@ if (isset($_GET['action'])) {
                     }
                     
                     // Refund paid online orders
-                    $cash_reconcile = false;
+
                     if ($txn['payment_type'] === 'online' && $txn['payment_status'] === 'paid') {
                         // Import refund processing function
                         require_once __DIR__ . '/../config/payment.php';
@@ -513,9 +539,9 @@ if (isset($_GET['action'])) {
                         $payment_stmt = $pdo->prepare(
                             'SELECT payment_id FROM payments 
                              WHERE transaction_id = ? AND status = \'completed\'
-                             LIMIT 1'
+                             ORDER BY (payment_reference=?) DESC, payment_id DESC LIMIT 1'
                         );
-                        $payment_stmt->execute([$txn_id]);
+                        $payment_stmt->execute([$txn_id,$txn['payment_reference']]);
                         $payment = $payment_stmt->fetch();
                         
                         if ($payment) {
@@ -533,26 +559,7 @@ if (isset($_GET['action'])) {
                             }
                         }
                     }
-                    // L1: A cancelled order whose cash had already been received by
-                    // the seller has NO gateway refund path. Flag the cash_payments
-                    // audit record so the obligation is visible to both the seller
-                    // (via the response warning) and to PTU admins reviewing
-                    // Dibatalkan + paid_cash anomalies.
-                    elseif ($txn['payment_type'] === 'cash' && $txn['payment_status'] === 'paid_cash') {
-                        $cash_reconcile = true;
-                        $pdo->prepare(
-                            "UPDATE cash_payments
-                                SET seller_notes = CONCAT(
-                                        COALESCE(seller_notes, ''),
-                                        '\n[CASH_RECONCILE ', NOW(), '] Penjual membatalkan pesanan setelah tunai diterima. Wajib pulangkan RM', ?, ' kepada pembeli secara manual.')
-                              WHERE transaction_id = ?"
-                        )->execute([
-                            number_format($txn['total_amount'], 2, '.', ''),
-                            $txn_id,
-                        ]);
-                        error_log("[update_order_status] CASH_RECONCILE txn={$txn_id} seller cancelled AFTER confirming cash receipt — buyer must receive RM{$txn['total_amount']} manually");
                     }
-                }
 
                 $pdo->commit();
 
@@ -561,14 +568,6 @@ if (isset($_GET['action'])) {
                     'message'    => "Status pesanan dikemas kini kepada {$new_status}.",
                     'new_status' => $new_status,
                 ];
-                if (!empty($cash_reconcile)) {
-                    $resp['cash_reconcile_required'] = true;
-                    $resp['warning'] = 'Amaran: Anda telah menerima pembayaran tunai untuk pesanan ini. Sila pulangkan wang kepada pembeli secara manual. Rekod ini akan disemak oleh PTU.';
-                    // Also bake the warning into `message` so the existing success
-                    // toast (which only reads data.message) surfaces it to the
-                    // seller without a frontend change.
-                    $resp['message'] .= ' ⚠ ' . $resp['warning'];
-                }
                 echo json_encode($resp);
             } catch (PDOException $e) {
                 if ($pdo->inTransaction()) {
@@ -655,12 +654,14 @@ if (isset($_GET['action'])) {
                 "SELECT t.transaction_id, t.status, t.total_amount,
                         t.payment_type, t.payment_status,
                         t.payment_method, t.quantity, t.created_at,
-                        p.name  AS product_name, p.category,
+                        EXISTS(SELECT 1 FROM return_shipments rs WHERE rs.transaction_id=t.transaction_id) AS has_return,
+                        t.item_name AS product_name, t.item_category AS category, t.returned_amount, t.approved_amount,
+            EXISTS(SELECT 1 FROM disputes dx WHERE dx.transaction_id=t.transaction_id AND dx.resolved_at IS NULL) AS open_claim,
                         u.full_name AS buyer_name,
                         COALESCE(NULLIF(u.matric_no, ''), u.staff_no) AS buyer_ident,
                         tp.score AS buyer_trust, tp.evidence_units AS buyer_trust_evidence,
                         r.rating
-                   FROM transactions t
+                   FROM order_totals t
                    JOIN products p ON t.product_id = p.product_id
                    JOIN users    u ON t.buyer_id   = u.user_id
               LEFT JOIN trust_profiles tp ON tp.user_id = t.buyer_id AND tp.profile_role = 'pembeli'
@@ -700,8 +701,8 @@ function fetch_seller_stats(PDO $pdo, int $seller_id): array
 {
     // Orders by status
     $stmt = $pdo->prepare(
-        'SELECT status, COUNT(*) AS cnt, COALESCE(SUM(total_amount),0) AS total
-           FROM transactions
+        'SELECT status, COUNT(*) AS cnt, COALESCE(SUM(net_amount),0) AS total
+           FROM order_totals
           WHERE seller_id = ?
           GROUP BY status'
     );
@@ -720,7 +721,8 @@ function fetch_seller_stats(PDO $pdo, int $seller_id): array
     // Average rating
     $stmt = $pdo->prepare(
         'SELECT COALESCE(AVG(rating),0) AS avg_rating, COUNT(*) AS total_reviews
-           FROM reviews WHERE seller_id = ?'
+           FROM reviews rv JOIN transactions tx ON tx.transaction_id=rv.transaction_id
+          WHERE rv.seller_id = ? AND tx.status=\'Selesai\''
     );
     $stmt->execute([$seller_id]);
     $rating_row = $stmt->fetch();
@@ -738,14 +740,14 @@ function fetch_seller_stats(PDO $pdo, int $seller_id): array
 
     // Weekly sales (last 7 days, one value per day)
     $stmt = $pdo->prepare(
-        'SELECT DATE(created_at) AS day,
+        'SELECT DATE(completed_at) AS day,
                 COUNT(*)        AS orders,
-                SUM(total_amount) AS sales
-           FROM transactions
+                SUM(net_amount) AS sales
+           FROM order_totals
           WHERE seller_id = ?
             AND status    = \'Selesai\'
-            AND created_at >= CURDATE() - INTERVAL 6 DAY
-          GROUP BY DATE(created_at)
+            AND completed_at >= CURDATE() - INTERVAL 6 DAY
+          GROUP BY DATE(completed_at)
           ORDER BY day ASC'
     );
     $stmt->execute([$seller_id]);
@@ -793,6 +795,10 @@ function fetch_seller_stats(PDO $pdo, int $seller_id): array
         'weekly'         => $weekly,
         'trust'          => $trust,
         'trust_score'    => (float)$trust['score'],
+        'trust_label'    => trust_score_display($trust),
+        'trust_topbar'   => trust_score_display($trust, 1),
+        'trust_color'    => trust_score_color($trust),
+        'trust_summary'  => trust_summary_text($trust),
         'is_verified'    => $is_verified,
         // carried with the other stats so ?action=get_stats and the initial
         // page render can never disagree about what is pending.
@@ -863,11 +869,13 @@ $stmt = $pdo->prepare(
     'SELECT t.transaction_id, t.status, t.total_amount,
             t.payment_type,   t.payment_status,
             t.quantity,       t.created_at,
-            p.name  AS product_name, p.category,
+            EXISTS(SELECT 1 FROM return_shipments rs WHERE rs.transaction_id=t.transaction_id) AS has_return,
+            t.item_name AS product_name, t.item_category AS category, t.returned_amount, t.approved_amount,
+            EXISTS(SELECT 1 FROM disputes dx WHERE dx.transaction_id=t.transaction_id AND dx.resolved_at IS NULL) AS open_claim,
             u.full_name AS buyer_name,
             COALESCE(NULLIF(u.matric_no, \'\'), u.staff_no) AS buyer_ident,
             tp.score AS buyer_trust, tp.evidence_units AS buyer_trust_evidence
-       FROM transactions t
+       FROM order_totals t
        JOIN products p ON t.product_id = p.product_id
        JOIN users    u ON t.buyer_id   = u.user_id
   LEFT JOIN trust_profiles tp ON tp.user_id = t.buyer_id AND tp.profile_role = \'pembeli\'
@@ -1116,6 +1124,42 @@ function payment_status_info(?string $status): array {
       .stats-grid{grid-template-columns:1fr 1fr}
       .two-col{grid-template-columns:1fr}
       .form-grid{grid-template-columns:1fr}
+    }
+    #tab-pesanan {container-type:inline-size}
+    .orders-heading {display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:15px}
+    .orders-heading h2 {font:400 21px 'DM Serif Display',serif}
+    #order-filters {margin:0;gap:4px;padding:4px;background:var(--cream2);border-radius:12px;flex-wrap:wrap}
+    #order-filters .filter-btn {color:var(--ink3);background:transparent;border:1px solid transparent;min-height:31px;padding:5px 12px;font-weight:500}
+    #order-filters .filter-btn:hover {color:var(--ink)}
+    #order-filters .active {background:white;box-shadow:0 1px 4px #17223018;color:#815810;border-color:#eadcb8;font-weight:600}
+    #tab-pesanan .tbl :is(th,td) {padding:14px 12px}
+    #tab-pesanan .tbl th {background:#fafbfc}
+    #orders-tbody strong {font-weight:600;display:block}
+    #orders-tbody small {display:block;font-size:11.5px;color:var(--ink3);margin-top:4px}
+    #orders-tbody td {overflow-wrap:anywhere}
+    .ord-ref small,.ord-sum {white-space:nowrap;font-variant-numeric:tabular-nums}
+    .ord-sum {font-weight:600}
+    .ord-product {width:26%}
+    .ord-refund {font-size:11.5px;margin-top:6px;color:var(--ink3)}
+    .ord-refund summary {color:#895b09;font-weight:500;cursor:pointer}
+    .ord-none {color:var(--ink4)}
+    .ord-actions [data-role] {display:flex;flex-wrap:wrap;align-items:center;gap:6px}
+    @container (max-width:940px) {
+      #tab-pesanan .tbl-wrap {border:none;box-shadow:none;background:none}
+      #tab-pesanan .tbl,#orders-tbody {display:block;min-width:0}
+      #tab-pesanan thead {position:absolute;clip-path:inset(50%);width:1px;height:1px;overflow:hidden}
+      #tab-pesanan #orders-tbody tr {display:grid;grid-template-columns:1fr auto;gap:12px 8px;padding:15px;border:1px solid var(--cream3);background:white;border-radius:14px;margin-bottom:12px;align-items:center}
+      #tab-pesanan #orders-tbody td {padding:0;border:none;background:transparent;min-width:0;width:auto}
+      .ord-ref strong,.ord-ref small {display:inline!important;margin-right:8px}
+      .ord-state {grid-area:1/2;justify-self:end}
+      .ord-product {grid-area:2/1}
+      .ord-sum {grid-area:2/2;justify-self:end}
+      .ord-paid {justify-self:end}
+      .ord-actions {grid-column:1/-1}
+      .ord-actions:has(.ord-none) {display:none}
+      .ord-actions [data-role] {justify-content:flex-end}
+      #order-filters {gap:1px}
+      #order-filters .filter-btn {padding:6px 8px}
     }
   </style>
   <meta name="theme-color" content="#171b26">
@@ -1421,6 +1465,13 @@ function payment_status_info(?string $status): array {
                   <div style="font-weight:500;max-width:180px;
                               white-space:nowrap;overflow:hidden;text-overflow:ellipsis">
                     <?= htmlspecialchars($o['product_name']) ?>
+                    <?php if ($o['returned_amount'] > 0 || $o['approved_amount'] > 0):
+                        $refund = $o['approved_amount'] ?? $o['returned_amount']; ?>
+                      <div style="font-size:12px;white-space:normal">
+                        <?= $o['approved_amount'] ? 'Bayaran balik diluluskan' : ($refund < $o['total_amount'] ? 'Bayaran balik sebahagian selesai' : 'Bayaran balik penuh selesai') ?>
+                        RM <?= number_format($refund,2) ?> · Baki selepas pulangan RM <?= number_format($o['total_amount']-$refund,2) ?>
+                      </div>
+                    <?php endif ?>
                   </div>
                   <div style="font-size:11px;color:var(--ink3)"><?= $o['category'] ?></div>
                 </td>
@@ -1456,36 +1507,33 @@ function payment_status_info(?string $status): array {
                 <td>
                   <div style="display:flex;gap:6px" data-role="actions">
                     <?php if ($o['status'] === 'Menunggu'): ?>
-                    <?php /* 'unpaid_cash' is only ever set by the cash checkout path
-                             (product.php), so it is the exact condition
-                             update_order_status blocks on. Without this control the
-                             seller had no way to record receiving the money, and the
-                             order could never move forward. */ ?>
                     <?php if (($o['payment_status'] ?? '') === 'unpaid_cash'): ?>
                     <button class="btn btn-primary btn-sm"
-                      onclick="openCashModal(<?= (int)$o['transaction_id'] ?>, '<?= number_format($o['total_amount'], 2, '.', '') ?>')">
-                      Sahkan Terima Tunai
+                      data-product="<?= htmlspecialchars($o['product_name'], ENT_QUOTES, 'UTF-8') ?>"
+                      data-buyer="<?= htmlspecialchars($o['buyer_name'], ENT_QUOTES, 'UTF-8') ?>"
+                      onclick="openCashModal(<?= (int)$o['transaction_id'] ?>, '<?= number_format($o['total_amount'], 2, '.', '') ?>', this)">
+                      Sahkan Tunai
                     </button>
-                    <button class="btn btn-success btn-sm" disabled
-                      title="Sahkan penerimaan tunai dahulu sebelum mengesahkan pesanan.">
-                      Sahkan
-                    </button>
-                    <?php else: ?>
+                    <?php elseif ($o['payment_status'] === 'paid'): ?>
                     <button class="btn btn-success btn-sm"
                       onclick="updateOrder(<?= $o['transaction_id'] ?>,'Disahkan')">
                       Sahkan
                     </button>
-                    <?php endif ?>
+                    <?php else: ?><span>Menunggu bayaran</span><?php endif ?>
                     <button class="btn btn-danger btn-sm"
                       onclick="updateOrder(<?= $o['transaction_id'] ?>,'Dibatalkan')">
                       Tolak
                     </button>
+                    <?php elseif ((!empty($o['has_return']) || !empty($o['approved_amount']) || !empty($o['open_claim']))): ?>
+                    <span>Dalam penyelesaian PTU</span>
                     <?php elseif ($o['status'] === 'Disahkan'): ?>
                     <span style="font-size:11px;color:var(--ink3)">Menunggu pengesahan penerimaan pembeli</span>
-                    <button class="btn btn-danger btn-sm"
+                    <?php if ($o['payment_status'] !== 'paid_cash'): ?>
+                      <button class="btn btn-danger btn-sm"
                       onclick="updateOrder(<?= $o['transaction_id'] ?>,'Dibatalkan')">
                       Batalkan
                     </button>
+                      <?php endif ?>
                     <?php endif ?>
                   </div>
                 </td>
@@ -1616,12 +1664,9 @@ function payment_status_info(?string $status): array {
            TAB: PESANAN DITERIMA
       ════════════════════════════════════════════════════ -->
       <div id="tab-pesanan" style="display:none">
-        <div class="section-hd">
-          <div style="font-family:'DM Serif Display',serif;font-size:20px">
-            Pesanan Diterima
-          </div>
-        </div>
-
+        <?php $returnView = 'seller'; require __DIR__ . '/../includes/return_panel.php'; ?>
+        <div class="orders-heading">
+          <h2>Senarai Pesanan</h2>
         <div class="filters" id="order-filters">
           <?php foreach(['Semua','Menunggu','Disahkan','Selesai','Dibatalkan'] as $s): ?>
           <button class="filter-btn <?= $s==='Semua'?'active':'' ?>"
@@ -1629,17 +1674,18 @@ function payment_status_info(?string $status): array {
           <?php endforeach ?>
         </div>
 
+        </div>
         <div class="tbl-wrap">
           <table class="tbl">
             <thead>
               <tr>
-                <th>No. Pesanan</th><th>Produk</th><th>Pembeli</th>
-                <th>Jumlah</th><th>Bayaran</th><th>Status</th><th>Masa</th><th>Tindakan</th>
+                <th>Pesanan</th><th>Produk</th><th>Pembeli</th>
+                <th>Jumlah</th><th>Bayaran</th><th>Status</th><th>Tindakan</th>
               </tr>
             </thead>
             <tbody id="orders-tbody">
               <tr>
-                <td colspan="8" style="text-align:center;padding:20px;color:var(--ink3)">
+                <td colspan="7" style="text-align:center;padding:20px;color:var(--ink3)">
                   <span class="spinner"></span> Memuatkan pesanan...
                 </td>
               </tr>
@@ -1828,42 +1874,22 @@ function payment_status_info(?string $status): array {
 
 <!-- ═══════════════════════════════════════════════════════════
      MODAL: SAHKAN PENERIMAAN BAYARAN TUNAI
-     Records physical cash receipt (payment_status unpaid_cash ->
-     paid_cash) so "Sahkan" becomes available on a cash order.
 ════════════════════════════════════════════════════════════ -->
-<div id="modal-cash" class="modal-bg" style="display:none">
-  <div class="modal">
-    <div class="modal-title">Sahkan Penerimaan Bayaran Tunai</div>
-    <div class="modal-sub" id="cash-sub">Pesanan</div>
-
-    <div class="form-group">
-      <label class="form-label">Jumlah Diterima (RM)</label>
-      <input class="form-input" id="cash-amount" type="number"
-             step="0.01" min="0.01" style="max-width:180px">
-      <div style="font-size:11px;color:var(--ink3);margin-top:4px">
-        Mesti sepadan dengan jumlah pesanan.
-      </div>
+<div id="modal-cash" class="modal-bg" style="display:none" role="dialog" aria-modal="true" aria-labelledby="cash-title">
+  <div class="modal" style="max-width:440px;overflow-wrap:anywhere">
+    <div class="modal-title" id="cash-title">Sahkan Bayaran dan Pesanan</div>
+    <div class="modal-sub" id="cash-sub"></div>
+    <div style="background:var(--cream2);padding:16px;border-radius:12px;line-height:1.6">
+      <strong id="cash-product"></strong>
+      <div>Pembeli: <span id="cash-buyer"></span></div>
+      <div style="margin-top:12px">Jumlah bayaran tunai</div>
+      <strong id="cash-amount" style="font-size:24px"></strong>
     </div>
-
-    <div class="form-group">
-      <label class="form-label">Kaedah Penerimaan</label>
-      <select class="form-input" id="cash-method">
-        <option>Serah tangan</option>
-        <option>Deposit ke akaun bank</option>
-        <option>Diterima melalui e-dompet</option>
-      </select>
-    </div>
-
-    <div class="form-group">
-      <label class="form-label">Nota (pilihan)</label>
-      <input class="form-input" id="cash-notes" type="text" maxlength="255"
-             placeholder="cth. Serah di perpustakaan FKEE">
-    </div>
-
+    <p style="margin:18px 0">Adakah anda sudah menerima bayaran tunai penuh daripada pembeli?</p>
     <div style="display:flex;justify-content:flex-end;gap:8px">
       <button class="btn" onclick="closeCashModal()">Batal</button>
       <button class="btn btn-primary" id="cash-submit-btn"
-              onclick="submitCashConfirm()">Sahkan Penerimaan</button>
+              onclick="submitCashConfirm()">Ya, Bayaran Diterima</button>
     </div>
   </div>
 </div>
@@ -1943,6 +1969,7 @@ function showTab(name) {
   document.getElementById('topbar-title').textContent = TITLES[name];
 
   if (name === 'pesanan') {
+    reloadItemReturns();
     loadOrders(_currentOrdersFilter, _currentOrdersPage);
   }
 
@@ -1989,88 +2016,51 @@ async function api(action, params = {}, body = null, isFormData = false) {
 }
 
 // ── Cash receipt confirmation ─────────────────────────────────
-// update_order_status refuses to approve a cash order while
-// payment_status = 'unpaid_cash' (422 + action_required). This modal is the
-// only client path into the confirm_cash_payment endpoint, so without it a
-// cash order is stranded: the seller has the money but the system cannot know.
 let cashTxnId = null;
+let cashTrigger = null;
 
-function openCashModal(txn_id, amount) {
+function openCashModal(txn_id, amount, trigger) {
   cashTxnId = txn_id;
-  const m = document.getElementById('modal-cash');
-  if (!m) return;
-  document.getElementById('cash-sub').textContent = `Pesanan #${txn_id} — RM ${amount}`;
-  // Pre-fill the exact total: the server rejects any amount that does not
-  // match total_amount within RM0.01, so the default must be the right number.
-  document.getElementById('cash-amount').value = amount;
-  document.getElementById('cash-method').value = 'Serah tangan';
-  document.getElementById('cash-notes').value  = '';
-  m.style.display = 'flex';
+  cashTrigger = trigger;
+  document.getElementById('cash-sub').textContent = `Pesanan #${txn_id}`;
+  document.getElementById('cash-product').textContent = trigger.dataset.product;
+  document.getElementById('cash-buyer').textContent = trigger.dataset.buyer;
+  document.getElementById('cash-amount').textContent = 'RM ' + amount;
+  document.getElementById('modal-cash').style.display = 'flex';
+  document.querySelector('#modal-cash button').focus();
 }
 
 function closeCashModal() {
-  const m = document.getElementById('modal-cash');
-  if (m) m.style.display = 'none';
+  if (document.getElementById('cash-submit-btn').disabled) return;
+  document.getElementById('modal-cash').style.display = 'none';
+  cashTrigger?.focus();
+  cashTrigger = null;
   cashTxnId = null;
 }
 
 async function submitCashConfirm() {
-  if (!cashTxnId) return;
+  const btn = document.getElementById('cash-submit-btn');
+  if (!cashTxnId || btn.disabled) return;
   const txn_id = cashTxnId;
-  const amount = document.getElementById('cash-amount').value;
-  const btn    = document.getElementById('cash-submit-btn');
-
-  if (!amount || parseFloat(amount) <= 0) {
-    showToast('Sila masukkan jumlah yang diterima.', 'error');
-    return;
-  }
-
   btn.disabled = true;
   btn.textContent = 'Menyimpan...';
   let data;
   try {
-    data = await api('confirm_cash_payment', {}, {
-      transaction_id:      txn_id,
-      amount_received:     amount,
-      payment_method_detail: document.getElementById('cash-method').value,
-      seller_notes:        document.getElementById('cash-notes').value,
-    });
+    data = await api('confirm_cash_payment', {}, {transaction_id: txn_id, confirm_order: 1});
+  } catch {
+    showToast('Semak semula status pesanan sebelum mencuba lagi.', 'error');
+    return;
   } finally {
     btn.disabled = false;
-    btn.textContent = 'Sahkan Penerimaan';
+    btn.textContent = 'Ya, Bayaran Diterima';
   }
-
   if (!data.success) {
     showToast(data.message || 'Gagal mengesahkan pembayaran tunai.', 'error');
     return;
   }
-
   closeCashModal();
   showToast(data.message, 'success');
-
-  // Recording the cash receipt is exactly what clears one "perlu tindakan" item
-  // from the badge, so the counters must be re-read like every other action.
-  refreshStats();
-
-  // Swap the row in place: payment badge goes green and the now-unblocked
-  // "Sahkan" button becomes live. The same order can appear in both the
-  // dashboard quick-view and the Pesanan tab, hence the shared data-order-row key.
-  document.querySelectorAll(`[data-order-row="${txn_id}"]`).forEach(row => {
-    const pay = row.querySelector('[data-role="pay-badge"]');
-    if (pay) {
-      pay.className = 'badge badge-green';
-      pay.style.whiteSpace = 'nowrap';
-      pay.innerHTML = '<span class="badge-dot"></span>Dibayar (Tunai)';
-    }
-    const btns = row.querySelector('[data-role="actions"]');
-    if (btns) {
-      btns.innerHTML = `
-        <button class="btn btn-success btn-sm"
-          onclick="updateOrder(${txn_id},'Disahkan')">Sahkan</button>
-        <button class="btn btn-danger btn-sm"
-          onclick="updateOrder(${txn_id},'Dibatalkan')">Tolak</button>`;
-    }
-  });
+  refreshOrderRows(txn_id, 'Disahkan', 'paid_cash');
 }
 
 // ── Order actions ─────────────────────────────────────────────
@@ -2109,41 +2099,49 @@ async function updateOrder(txn_id, status) {
   if (data.success) {
     showToast(data.message || 'Status dikemas kini!', 'success');
 
-    // The same order can appear in BOTH the dashboard quick-view table and the
-    // "Pesanan Diterima" tab. They now share a data-order-row key (not duplicate
-    // ids), so refresh every matching row in place without a full reload.
-    const badgeClass = {
-      Menunggu:'badge-gold', Disahkan:'badge-blue',
-      Selesai:'badge-green', Dibatalkan:'badge-red',
-    }[status] || 'badge-gray';
-
-    document.querySelectorAll(`[data-order-row="${txn_id}"]`).forEach(row => {
-      const badge = row.querySelector('[data-role="status-badge"]');
-      if (badge) {
-        badge.className = `badge ${badgeClass}`;
-        badge.innerHTML = `<span class="badge-dot"></span>${status}`;
-      }
-
-      const btns = row.querySelector('[data-role="actions"]');
-      if (btns) {
-        if (status === 'Disahkan') {
-          btns.innerHTML = `
-            <span style="font-size:11px;color:var(--ink3)">Menunggu pengesahan pembeli</span>
-            <button class="btn btn-danger btn-sm"
-              onclick="updateOrder(${txn_id},'Dibatalkan')">Batalkan</button>`;
-        } else {
-          btns.innerHTML = `<span style="font-size:11px;color:var(--ink4)">${status}</span>`;
-        }
-      }
-    });
-
-    // Refresh top stats quietly
-    refreshStats();
+    refreshOrderRows(txn_id, status);
   } else {
     showToast(data.message || 'Ralat tidak diketahui.', 'error');
     // Also alert so user sees it clearly
     alert('Gagal: ' + (data.message || 'Ralat tidak diketahui.'));
   }
+}
+
+function refreshOrderRows(txn_id, status, paymentStatus = null) {
+  // The same order can appear in BOTH the dashboard quick-view table and the
+  // "Pesanan Diterima" tab. They now share a data-order-row key (not duplicate
+  // ids), so refresh every matching row in place without a full reload.
+  const badgeClass = {
+    Menunggu:'badge-gold', Disahkan:'badge-blue',
+    Selesai:'badge-green', Dibatalkan:'badge-red',
+  }[status] || 'badge-gray';
+
+  document.querySelectorAll(`[data-order-row="${txn_id}"]`).forEach(row => {
+    if (paymentStatus) {
+      const pay = row.querySelector('[data-role="pay-badge"]');
+      if (pay) pay.outerHTML = payInfo({payment_status: paymentStatus});
+    }
+    const badge = row.querySelector('[data-role="status-badge"]');
+    if (badge) {
+      badge.className = `badge ${badgeClass}`;
+      badge.innerHTML = `<span class="badge-dot"></span>${status}`;
+    }
+
+    const btns = row.querySelector('[data-role="actions"]');
+    if (btns) {
+      if (status === 'Disahkan') {
+        btns.innerHTML = `
+          <span style="font-size:11px;color:var(--ink3)">Menunggu pengesahan pembeli</span>
+          ${paymentStatus !== 'paid_cash' ? `<button class="btn btn-danger btn-sm"
+            onclick="updateOrder(${txn_id},'Dibatalkan')">Batalkan</button>` : ''}`;
+      } else {
+        btns.innerHTML = `<span style="font-size:11px;color:var(--ink4)">${status}</span>`;
+      }
+    }
+  });
+
+  // Refresh top stats quietly
+  refreshStats();
 }
 
 // ── Pending-action badge ──────────────────────────────────────
@@ -2155,10 +2153,14 @@ async function refreshStats() {
   const data = await api('get_stats');
   if (!data.success) return;
   const s = data.stats;
-  document.getElementById('sc-trust').textContent    = Math.round(s.trust_score);
+  for (const [id, label] of [['sc-trust', s.trust_label], ['topbar-trust', s.trust_topbar]]) {
+    const el = document.getElementById(id);
+    el.textContent = label;
+    el.style.color = s.trust_color;
+  }
+  document.getElementById('sc-trust-sub').textContent = s.trust_summary;
   document.getElementById('sc-revenue').textContent  = 'RM ' + Math.round(s.revenue).toLocaleString('ms-MY');
   document.getElementById('sc-pending').textContent  = s.counts['Menunggu'] || 0;
-  document.getElementById('topbar-trust').textContent= s.trust_score.toFixed(1) + '/100';
   renderPendingNotify(s.notify);
 }
 
@@ -2190,16 +2192,16 @@ async function loadOrders(statusFilter = _currentOrdersFilter, page = _currentOr
   _currentOrdersPage   = page;
 
   const tbody = document.getElementById('orders-tbody');
-  tbody.innerHTML = `<tr><td colspan="8" style="text-align:center;padding:20px;color:var(--ink3)"><span class="spinner"></span> Memuatkan pesanan...</td></tr>`;
+  tbody.innerHTML = `<tr><td colspan="7" style="text-align:center;padding:20px;color:var(--ink3)"><span class="spinner"></span> Memuatkan pesanan...</td></tr>`;
 
   const data = await api('get_orders', { status: statusFilter, page, per_page: 10 });
   if (!data.success) {
-    tbody.innerHTML = `<tr><td colspan="8" style="text-align:center;padding:20px;color:var(--red)">Gagal memuatkan pesanan.</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="7" style="text-align:center;padding:20px;color:var(--red)">Gagal memuatkan pesanan.</td></tr>`;
     return;
   }
 
   if (!data.orders.length) {
-    tbody.innerHTML = `<tr><td colspan="8">
+    tbody.innerHTML = `<tr><td colspan="7">
       <div class="empty-state">
         <div style="font-size:32px;opacity:.3;margin-bottom:10px">📋</div>
         <div style="font-weight:500">Tiada pesanan</div>
@@ -2223,57 +2225,60 @@ async function loadOrders(statusFilter = _currentOrdersFilter, page = _currentOr
 
     let actions = '';
     if (o.status === 'Menunggu') {
-      // Mirrors the server-rendered dashboard rows: a cash order cannot be
-      // approved until receipt is recorded, so offer the cash modal instead of
-      // a "Sahkan" the server would reject with 422.
       if (o.payment_status === 'unpaid_cash') {
         actions = `
         <button class="btn btn-primary btn-sm"
-          onclick="openCashModal(${o.transaction_id}, '${parseFloat(o.total_amount).toFixed(2)}')">Sahkan Terima Tunai</button>
-        <button class="btn btn-success btn-sm" disabled
-          title="Sahkan penerimaan tunai dahulu sebelum mengesahkan pesanan.">Sahkan</button>`;
-      } else {
+          data-product="${escapeHtml(o.product_name)}" data-buyer="${escapeHtml(o.buyer_name)}"
+          onclick="openCashModal(${o.transaction_id}, '${parseFloat(o.total_amount).toFixed(2)}', this)">Sahkan Tunai</button>`;
+      } else if (o.payment_status === 'paid') {
         actions = `
         <button class="btn btn-success btn-sm"
           onclick="updateOrder(${o.transaction_id},'Disahkan')">Sahkan</button>`;
+      } else {
+        actions = '<span>Menunggu bayaran</span>';
       }
       actions += `
         <button class="btn btn-danger btn-sm"
           onclick="updateOrder(${o.transaction_id},'Dibatalkan')">Tolak</button>`;
+    } else if ((Number(o.has_return) || Number(o.approved_amount) || Number(o.open_claim)) && o.status === 'Disahkan') {
+      actions = '<span>Dalam penyelesaian PTU</span>';
     } else if (o.status === 'Disahkan') {
       actions = `
         <span style="font-size:11px;color:var(--ink3)">Menunggu pengesahan pembeli</span>
-        <button class="btn btn-danger btn-sm"
-          onclick="updateOrder(${o.transaction_id},'Dibatalkan')">Batalkan</button>`;
+        ${o.payment_status !== 'paid_cash' ? `<button class="btn btn-danger btn-sm"
+          onclick="updateOrder(${o.transaction_id},'Dibatalkan')">Batalkan</button>` : ''}`;
     } else if (o.status === 'Selesai' && o.rating) {
       actions = `<span style="color:var(--gold)">${'★'.repeat(o.rating)}${'☆'.repeat(5-o.rating)}</span>`;
     } else {
-      actions = `<span style="font-size:11px;color:var(--ink4)">${o.status}</span>`;
+      actions = '<span class="ord-none" aria-label="Tiada tindakan">—</span>';
     }
 
+    const placed = new Date(o.created_at.replace(' ', 'T'));
+    const refund = Number(o.approved_amount ?? o.returned_amount);
+    const refundLabel = o.approved_amount ? 'Bayaran balik diluluskan'
+      : refund < Number(o.total_amount) ? 'Bayaran balik sebahagian selesai' : 'Bayaran balik penuh selesai';
     return `<tr data-order-row="${o.transaction_id}">
-      <td style="font-size:11px;color:var(--ink3)">#${o.transaction_id}</td>
-      <td>
-        <div style="font-weight:500;max-width:150px;white-space:nowrap;
-                    overflow:hidden;text-overflow:ellipsis">${escapeHtml(o.product_name)}</div>
-        <div style="font-size:11px;color:var(--ink3)">${escapeHtml(o.category)}</div>
+      <td class="ord-ref"><strong>#${o.transaction_id}</strong>
+        <small>${placed.toLocaleDateString('ms-MY',{day:'numeric',month:'short'})} · ${placed.toLocaleTimeString('ms-MY',{hour:'2-digit',minute:'2-digit',hour12:false})}</small>
       </td>
-      <td>
-        <div>${escapeHtml(o.buyer_name)}</div>
-        <div style="font-size:11px;color:var(--ink3)">
-          ${escapeHtml(o.buyer_ident)} · <span style="font-weight:600;color:${trustColor}">Skor Pembeli: ${btText}</span>
-        </div>
+      <td class="ord-product">
+        <strong>${escapeHtml(o.product_name)}</strong>
+        <small>${escapeHtml(o.category)}</small>
+        ${refund > 0 ? `<details class="ord-refund">
+          <summary>${refundLabel} · RM&nbsp;${refund.toFixed(2)}</summary>
+          Baki selepas pulangan RM&nbsp;${(o.total_amount-refund).toFixed(2)}
+        </details>` : ''}
       </td>
-      <td>RM ${parseFloat(o.total_amount).toFixed(2)}</td>
-      <td style="white-space:nowrap">${payInfo(o)}</td>
-      <td><span class="badge ${badgeClass}" data-role="status-badge">
+      <td class="ord-buyer">
+        <strong>${escapeHtml(o.buyer_name)}</strong>
+        <small>${escapeHtml(o.buyer_ident)} · <span style="color:${trustColor}">Skor: ${btText}</span></small>
+      </td>
+      <td class="ord-sum">RM&nbsp;${parseFloat(o.total_amount).toFixed(2)}</td>
+      <td class="ord-paid">${payInfo(o)}</td>
+      <td class="ord-state"><span class="badge ${badgeClass}" data-role="status-badge">
         <span class="badge-dot"></span>${o.status}
       </span></td>
-      <td style="font-size:11px;color:var(--ink3)">
-        ${new Date(o.created_at).toLocaleDateString('ms-MY',
-          {day:'2-digit',month:'short',hour:'2-digit',minute:'2-digit'})}
-      </td>
-      <td><div style="display:flex;gap:6px" data-role="actions">${actions}</div></td>
+      <td class="ord-actions"><div data-role="actions">${actions}</div></td>
     </tr>`;
   }).join('');
 
@@ -2452,6 +2457,7 @@ function openEditModal(product) {
   document.getElementById('edit-status').value   = product.status;
   document.getElementById('edit-price').value    = product.price;
   document.getElementById('edit-stock').value    = product.stock;
+  document.getElementById('edit-stock').dataset.original = product.stock;
   document.getElementById('edit-desc').value     = product.description || '';
   document.getElementById('edit-image').value    = '';
   document.getElementById('edit-errors').textContent = '';
@@ -2480,6 +2486,7 @@ async function submitEdit() {
   fd.append('category',    document.getElementById('edit-category').value);
   fd.append('description', document.getElementById('edit-desc').value);
   fd.append('price',       document.getElementById('edit-price').value);
+  fd.append('expected_stock', document.getElementById('edit-stock').dataset.original);
   fd.append('stock',       document.getElementById('edit-stock').value);
   fd.append('status',      document.getElementById('edit-status').value);
   const img = document.getElementById('edit-image').files[0];
@@ -2694,51 +2701,7 @@ function selectChatContact(contactId, fullName, trustDisplay, isVerified, trustC
   loadChatMessages(contactId);
 }
 
-async function loadChatMessages(contactId) {
-  if (window.activeContactId !== contactId) return;
-  try {
-    const res = await fetch(`../chat_api.php?action=get_messages&contact_id=${contactId}`);
-    const data = await res.json();
-    if (!data.success) return;
-
-    const streamEl = document.getElementById('chat-messages-stream');
-    if (!data.messages.length) {
-      streamEl.innerHTML = `
-        <div style="margin:auto; text-align:center; color:var(--ink3); font-size:12px;">
-          Mula bersembang dengan pembeli ini.
-        </div>
-      `;
-      return;
-    }
-
-    const myId = <?= $seller_id ?>;
-    streamEl.innerHTML = data.messages.map(m => {
-      const isMe = m.sender_id === myId;
-      const align = isMe ? 'align-self: flex-end; background: var(--gold-pale); border-bottom-right-radius: 2px;' : 'align-self: flex-start; background: #fff; border-bottom-left-radius: 2px;';
-      const timeStr = new Date(m.created_at).toLocaleTimeString('ms-MY', { hour: '2-digit', minute: '2-digit', hour12: false });
-      
-      const productCard = m.product_name ? `
-        <a href="../product.php?id=${m.product_id}" style="text-decoration:none; display:block; background:var(--cream2); padding:8px; border-radius:6px; border:1px solid var(--cream3); margin-bottom:6px; font-size:11px; color:var(--ink); text-align:left;">
-          📦 <b>${escapeHtml(m.product_name)}</b><br>
-          <span style="font-weight:600;">RM ${parseFloat(m.product_price).toFixed(2)}</span>
-        </a>
-      ` : '';
-
-      return `
-        <div style="max-width: 70%; padding: 10px 14px; border-radius: 12px; font-size: 13px; color: var(--ink); ${align} box-shadow: 0 1px 2px rgba(0,0,0,0.05);">
-          ${productCard}
-          <div style="white-space: pre-wrap; word-break: break-word; text-align:left;">${escapeHtml(m.message_text)}</div>
-          <div style="font-size: 9px; color: var(--ink4); text-align: right; margin-top: 4px; line-height: 1;">${timeStr}</div>
-        </div>
-      `;
-    }).join('');
-
-    // Scroll to bottom
-    streamEl.scrollTop = streamEl.scrollHeight;
-  } catch (e) {
-    console.error('loadChatMessages error:', e);
-  }
-}
+<?php require __DIR__.'/../includes/chat_history.php'; ?>
 
 async function sendChatMessage() {
   const inputEl = document.getElementById('chat-message-input');

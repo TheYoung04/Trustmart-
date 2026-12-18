@@ -42,7 +42,7 @@ check('buyer JS has effectiveScore() helper', strpos($buyerSrc, 'function effect
 check('buyer JS badge hides when AI matches baseline',
     strpos($buyerSrc, 'if (adj >= 0 && risk < 25)') !== false, $pass, $fail);
 check('both buyer card queries select ai_adjustment',
-    substr_count($buyerSrc, 'tp.ai_trust_score, tp.ai_adjustment, tp.fraud_risk') === 2, $pass, $fail);
+    substr_count($buyerSrc, 'AS ai_trust_score, tp.ai_adjustment, tp.fraud_risk') === 2, $pass, $fail);
 
 echo "\n-- live: search_products payload --\n";
 $jar = sys_get_temp_dir() . '/tm_card_merge.txt';

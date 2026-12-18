@@ -202,7 +202,7 @@ function apply_payment_gateway_result(PDO $pdo, $ref, $success, $response_json) 
     try {
         $stmt = $pdo->prepare("
             SELECT p.payment_id, p.status AS payment_status,
-                   t.transaction_id AS txn_id, t.status AS order_status
+                   t.transaction_id AS txn_id, t.status AS order_status, t.payment_reference AS current_ref, t.payment_status AS order_payment
               FROM payments p
               JOIN transactions t ON t.transaction_id = p.transaction_id
              WHERE p.payment_reference = ?
@@ -216,6 +216,13 @@ function apply_payment_gateway_result(PDO $pdo, $ref, $success, $response_json) 
             return ['ok' => false, 'state' => 'not_found', 'error' => 'Payment not found'];
         }
 
+        // Handle a replay before testing the order status. Fulfilment may
+        // have finished since the original notification.
+        if (in_array($payment['payment_status'], ['completed','refunded'], true)) {
+            $pdo->rollBack();
+            return ['ok'=>true,'state'=>'already_processed','error'=>null];
+        }
+
         if ($success) {
             // A payment can still be open while the ORDER has been cancelled
             // (or otherwise moved out of a payable state). Only a payable
@@ -223,7 +230,9 @@ function apply_payment_gateway_result(PDO $pdo, $ref, $success, $response_json) 
             // for a non-payable order is captured truthfully and routed to
             // refund/reconciliation — it is NEVER silently fulfilled.
             // FIX H1: Auto-queue and process refund for late payments.
-            $order_payable = in_array($payment['order_status'], ['Menunggu', 'Disahkan'], true);
+            $order_payable = $payment['order_status'] === 'Menunggu'
+                && in_array($payment['order_payment'], ['pending','failed','unpaid'], true)
+                && (!$payment['current_ref'] || $payment['current_ref'] === $ref);
 
             if (!$order_payable) {
                 // Mark payment as completed (money captured)
@@ -250,6 +259,11 @@ function apply_payment_gateway_result(PDO $pdo, $ref, $success, $response_json) 
                 
                 $pdo->commit();
                 
+                // A different attempt may already have paid this order. Leave
+                // that order intact and surface the extra capture for PTU.
+                if ($payment['order_status'] !== 'Dibatalkan') {
+                    return ['ok'=>true,'state'=>'needs_reconciliation','error'=>null];
+                }
                 // Process refund immediately (non-blocking)
                 try {
                     $refund_result = process_payment_refund(
@@ -278,14 +292,14 @@ function apply_payment_gateway_result(PDO $pdo, $ref, $success, $response_json) 
                 }
             }
 
-            // Only a still-pending/processing payment may transition to paid.
+            // A verified success may follow a failed attempt on the same bill.
             $stmt = $pdo->prepare("
                 UPDATE payments
                    SET status = 'completed',
                        paid_at = CURRENT_TIMESTAMP,
                        gateway_response = ?
                  WHERE payment_id = ?
-                   AND status IN ('pending', 'processing')
+                   AND status IN ('pending', 'processing', 'failed')
             ");
             $stmt->execute([$response_json, $payment['payment_id']]);
 
@@ -319,8 +333,9 @@ function apply_payment_gateway_result(PDO $pdo, $ref, $success, $response_json) 
             $pdo->prepare("
                 UPDATE transactions
                    SET payment_status = 'failed'
-                 WHERE transaction_id = ?
-            ")->execute([$payment['txn_id']]);
+                    WHERE transaction_id = ? AND status='Menunggu' AND payment_status IN ('pending','unpaid')
+                      AND (payment_reference IS NULL OR payment_reference=?)
+            ")->execute([$payment['txn_id'],$ref]);
         }
         $pdo->commit();
         return ['ok' => true, 'state' => 'failed', 'error' => null];
@@ -343,9 +358,8 @@ function apply_payment_gateway_result(PDO $pdo, $ref, $success, $response_json) 
  * the dispute here rather than required of every call site, so a caller that
  * forgets the argument still honours what the admin chose — the gateway refund
  * and the admin's manual sign-off therefore cannot disagree about the number.
- * Clamped to the amount actually paid: a refund can never exceed the payment it
- * refunds. Anything >= the payment (including a bad/zero value) is treated as
- * full, which is the only safe default.
+ * Only cancellation without a settlement defaults to the full paid amount.
+ * Invalid decisions must stop processing before any payment action.
  *
  * @param array    $payment       A payments row (needs 'amount' and 'transaction_id')
  * @param float|string|null $explicit  Caller-supplied amount, if any
@@ -354,27 +368,32 @@ function apply_payment_gateway_result(PDO $pdo, $ref, $success, $response_json) 
 function resolve_refund_amount(PDO $pdo, array $payment, $explicit = null): array {
     $paid_amount = (float)$payment['amount'];
 
-    if ($explicit !== null && is_numeric($explicit)) {
-        $amount = (float)$explicit;
-    } else {
-        $stmt = $pdo->prepare(
-            "SELECT settlement_refund_amount
-               FROM disputes
-              WHERE transaction_id = ?
-                AND settlement_refund_amount IS NOT NULL
-              ORDER BY dispute_id DESC
-              LIMIT 1"
-        );
-        $stmt->execute([$payment['transaction_id']]);
-        $decided = $stmt->fetchColumn();
-        $amount = ($decided === false || $decided === null) ? $paid_amount : (float)$decided;
+    $stmt = $pdo->prepare("SELECT settlement_refund_amount FROM disputes
+                            WHERE transaction_id=? AND settlement_status IN ('queued','completed') LIMIT 1");
+    $stmt->execute([$payment['transaction_id']]);
+    $decision = $stmt->fetch();
+    if (is_extra_capture($payment)) $decision = false;
+    $value = $decision ? $decision['settlement_refund_amount'] : ($explicit ?? $payment['amount']);
+    if (!is_numeric($value) || (float)$value <= 0 || (float)$value > $paid_amount
+        || round((float)$value,2) !== (float)$value
+        || ($explicit !== null && (!is_numeric($explicit) || (float)$explicit !== (float)$value))) {
+        throw new DomainException('Jumlah bayaran balik tidak sah. Semak keputusan PTU.');
     }
+    return ['amount'=>(float)$value, 'is_partial'=>(float)$value < $paid_amount];
+}
 
-    $amount = round($amount, 2);
-    if ($amount <= 0 || $amount >= $paid_amount) {
-        return ['amount' => round($paid_amount, 2), 'is_partial' => false];
-    }
-    return ['amount' => $amount, 'is_partial' => true];
+// Returning an extra charge must leave the original payment and claim intact.
+function is_extra_capture(array $payment): bool {
+    return !empty($payment['current_ref']) && $payment['current_ref'] !== $payment['payment_reference'];
+}
+
+// Only close an outstanding fulfilment after the approved money movement succeeds.
+function close_settled_order(PDO $pdo, int $id): void {
+    $pdo->prepare("UPDATE transactions SET status='Selesai',completed_by='system',completed_at=NOW()
+        WHERE transaction_id=? AND status='Disahkan' AND EXISTS (
+          SELECT 1 FROM disputes WHERE transaction_id=? AND settlement_status='completed'
+          AND settlement_fulfilment='Kekal Selesai' AND settlement_refund_amount>0
+        )")->execute([$id,$id]);
 }
 
 /**
@@ -413,7 +432,7 @@ function process_payment_refund($pdo, $payment_id, $refund_reason = 'Order cance
         
         // Lock and fetch payment record
         $stmt = $pdo->prepare("
-            SELECT p.*, t.transaction_id, t.buyer_id, t.seller_id, t.total_amount
+            SELECT p.*, t.transaction_id, t.buyer_id, t.seller_id, t.total_amount, t.payment_reference AS current_ref
             FROM payments p
             JOIN transactions t ON t.transaction_id = p.transaction_id
             WHERE p.payment_id = ?
@@ -513,7 +532,7 @@ function process_payment_refund($pdo, $payment_id, $refund_reason = 'Order cance
         // Process refund based on payment method
         $refund_result = null;
         
-        if ($payment['payment_method'] === 'toyyibpay' && TOYYIBPAY_ENABLED) {
+        if ($payment['payment_method'] === 'toyyibpay') {
             // Process ToyyibPay refund
             try {
                 require_once __DIR__ . '/../payment/toyyibpay_helper.php';
@@ -522,7 +541,7 @@ function process_payment_refund($pdo, $payment_id, $refund_reason = 'Order cance
                 
                 // Extract bill code from gateway_response
                 $gateway_data = json_decode($payment['gateway_response'], true);
-                $bill_code = $gateway_data['billCode'] ?? null;
+                $bill_code = $gateway_data['billCode'] ?? $gateway_data['billcode'] ?? null;
                 
                 if (!$bill_code) {
                     throw new Exception('Bill code not found in payment record');
@@ -577,29 +596,33 @@ function process_payment_refund($pdo, $payment_id, $refund_reason = 'Order cance
                 $payment_id
             ]);
             
-            // Update transaction payment_status. A partial refund leaves the
-            // payment genuinely not-refunded, so the badge must not claim it is.
-            $stmt = $pdo->prepare("
-                UPDATE transactions
-                SET payment_status = CASE WHEN ? = 'completed' AND ? = 0 THEN 'refunded' ELSE payment_status END
-                WHERE transaction_id = ?
-            ");
-            $stmt->execute([$new_status, $is_partial ? 1 : 0, $payment['transaction_id']]);
-            
-            // #5: close the settlement lifecycle. Only once money has actually
-            // left (completed) does the decision become 'completed'; a gateway
-            // 'processing' refund keeps it 'queued' so the admin still owns it
-            // and can see it is unresolved.
-            if ($new_status === 'completed') {
+            if (!is_extra_capture($payment)) {
+                // Update transaction payment_status. A partial refund leaves the
+                // payment genuinely not-refunded, so the badge must not claim it is.
                 $stmt = $pdo->prepare("
-                    UPDATE disputes
-                    SET settlement_status = 'completed'
+                    UPDATE transactions
+                    SET payment_status = CASE WHEN ? = 'completed' AND ? = 0 THEN 'refunded' ELSE payment_status END
                     WHERE transaction_id = ?
-                      AND settlement_status = 'queued'
                 ");
-                $stmt->execute([$payment['transaction_id']]);
+                $stmt->execute([$new_status, $is_partial ? 1 : 0, $payment['transaction_id']]);
+
+                // #5: close the settlement lifecycle. Only once money has actually
+                // left (completed) does the decision become 'completed'; a gateway
+                // 'processing' refund keeps it 'queued' so the admin still owns it
+                // and can see it is unresolved.
+                if ($new_status === 'completed') {
+                    $stmt = $pdo->prepare("
+                        UPDATE disputes
+                        SET settlement_status = 'completed'
+                        WHERE transaction_id = ?
+                          AND settlement_status = 'queued'
+                    ");
+                    $stmt->execute([$payment['transaction_id']]);
+                    close_settled_order($pdo, $payment['transaction_id']);
+                }
+
             }
-            
+
             error_log("[process_payment_refund] payment={$payment_id} refunded={$refund_amount}/" . round((float)$payment['amount'], 2) . ($is_partial ? ' PARTIAL' : ' FULL') . " status={$new_status}");
             
             if ($ownTransaction) {

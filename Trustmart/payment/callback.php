@@ -75,7 +75,11 @@ if ($payment_check['payment_method'] !== 'toyyibpay') {
 }
 
 // Verify payment with ToyyibPay if using their gateway
-if ($payment_check['payment_method'] === 'toyyibpay' && TOYYIBPAY_ENABLED) {
+if ($payment_check['payment_method'] === 'toyyibpay') {
+    if (!TOYYIBPAY_ENABLED) {
+        http_response_code(503);
+        exit('Gateway unavailable');
+    }
     // Bind the callback to the bill WE created for this payment. Without this
     // a forged billcode (some other already-paid bill) could authorise this
     // order, because verifyPayment() trusts the billcode in the request. Check
@@ -91,9 +95,10 @@ if ($payment_check['payment_method'] === 'toyyibpay' && TOYYIBPAY_ENABLED) {
         require_once __DIR__ . '/toyyibpay_helper.php';
         
         $toyyibpay = new ToyyibPayHelper();
-        $verified = $toyyibpay->verifyPayment($_POST);
+        $verified = $toyyibpay->verifyPayment($_POST, $payment_check['amount']);
         
-        if (!$verified) {
+        if (!$verified || $order_id !== $our_ref || $status !== $pay_status || $order_id !== ($_POST['order_id'] ?? null)
+            || $status !== ($_POST['status'] ?? null) || $billcode !== ($_POST['billcode'] ?? null)) {
             http_response_code(400);
             exit('Payment verification failed');
         }
@@ -102,6 +107,11 @@ if ($payment_check['payment_method'] === 'toyyibpay' && TOYYIBPAY_ENABLED) {
         http_response_code(500);
         exit('Verification error: ' . $e->getMessage());
     }
+}
+
+if (in_array($pay_status, ['2','4','pending'], true)) {
+    http_response_code(200);
+    exit('Payment pending');
 }
 
 // Terminal-state transition is delegated to the SINGLE authoritative
@@ -128,6 +138,7 @@ switch ($result['state']) {
     case 'already_processed':
         http_response_code(200);
         exit('Payment already processed');
+    case 'late_payment_refunded':
     case 'needs_reconciliation':
         // A genuine payment arrived for an order that is no longer payable
         // (e.g. cancelled mid-payment). Acknowledge so the gateway stops
